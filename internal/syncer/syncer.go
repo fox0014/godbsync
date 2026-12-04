@@ -217,8 +217,9 @@ func (s *Syncer) Expand() error {
 	return nil
 }
 
-// PreSyncStructureCheck 整库同步（通配符 * 展开）前的结构预检。
-// 仅当已展开（s.expanded，即配置含 name: "*"）时生效；对每张「已存在于目标库」的表，
+// PreSyncStructureCheck 同步前的结构预检。
+// 调用过 Expand() 即生效——显式表与通配符 * 都会检查（Expand 对两种情况都置 expanded）；
+// 对每张「已存在于目标库」的表，
 // 读取源列并与目标表现有列比对，由 Writer.GenerateAlter 生成差异 DDL。
 // 发现任意结构不一致即返回错误（错误信息内含每张表的完整变更 SQL），调用方据此退出；
 // 此时尚未执行任何 truncate / 写入，目标库保持原状（即「还原」语义）。

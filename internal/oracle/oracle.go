@@ -476,15 +476,11 @@ func oracleGenerateCreate(db *sql.DB, table string, cols []types.Column, pk []st
 // 目标多出而源没有的列不参与（避免误删业务列）。只读目标库、不执行 DDL。
 // 返回空字符串表示结构一致。供整库同步前结构预检：发现不一致由调用方打印并退出。
 func (w *Writer) GenerateAlter(db *sql.DB, table string, srcCols []types.Column) (string, error) {
-	tgtCols, err := TableColumns(db, table)
+	tgtTypes, err := oracleTargetColumnTypes(db, table)
 	if err != nil {
 		return "", fmt.Errorf("读取目标表 %s 现有列失败: %w", table, err)
 	}
 	ver := detectOracleVersion(db)
-	tgtMap := make(map[string]types.Column, len(tgtCols))
-	for _, c := range tgtCols {
-		tgtMap[strings.ToUpper(c.Name)] = c
-	}
 	qT := w.QuoteIdentifier(table)
 	var stmts []string
 	for _, sc := range srcCols {
@@ -493,7 +489,7 @@ func (w *Writer) GenerateAlter(db *sql.DB, table string, srcCols []types.Column)
 			return "", e
 		}
 		qC := w.QuoteIdentifier(sc.Name)
-		tc, ok := tgtMap[strings.ToUpper(sc.Name)]
+		have, ok := tgtTypes[strings.ToUpper(sc.Name)]
 		if !ok {
 			line := fmt.Sprintf("ALTER TABLE %s ADD (%s %s", qT, qC, want)
 			if !sc.Nullable {
@@ -502,10 +498,6 @@ func (w *Writer) GenerateAlter(db *sql.DB, table string, srcCols []types.Column)
 			line += ")"
 			stmts = append(stmts, line+";")
 			continue
-		}
-		have, e := oracleType(tc, ver)
-		if e != nil {
-			have = ""
 		}
 		if have != want {
 			line := fmt.Sprintf("ALTER TABLE %s MODIFY (%s %s", qT, qC, want)
@@ -517,6 +509,74 @@ func (w *Writer) GenerateAlter(db *sql.DB, table string, srcCols []types.Column)
 		}
 	}
 	return strings.Join(stmts, "\n"), nil
+}
+
+// oracleTargetColumnTypes 从数据字典读取目标表已有列，返回「列名(大写) → 规范类型定义」。
+//
+// 不能用 oracleType 反向解析目标列：那个函数是「源方言类型名 → Oracle 定义」的单向映射，
+// NUMBER / CLOB / BINARY_DOUBLE 等 Oracle 自身类型名落进 default 分支会返回 error，
+// 调用方只会得到空串，于是每一列都被判成「不一致」并生成全表 MODIFY（结构预检恒失败）。
+//
+// 另外 all_tab_columns 的 CHAR_LENGTH 才是字符数，DATA_LENGTH 在 AL32UTF8 下是字节数
+// （VARCHAR2(4000) 会变成 16000），用后者会被 oracleType 误判成 CLOB。
+func oracleTargetColumnTypes(db *sql.DB, table string) (map[string]string, error) {
+	const q = `SELECT column_name, data_type, NVL(char_length, 0),
+	                  NVL(data_precision, 0), NVL(data_scale, 0)
+	           FROM all_tab_columns
+	           WHERE table_name = :1
+	             AND owner = COALESCE(
+	                   (SELECT owner FROM all_tab_columns
+	                     WHERE table_name = :2
+	                       AND owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
+	                       AND ROWNUM = 1),
+	                   (SELECT MIN(owner) FROM all_tab_columns WHERE table_name = :2))
+	           ORDER BY column_id`
+	up := strings.ToUpper(table)
+	rows, err := db.Query(q, up, up)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]string)
+	for rows.Next() {
+		var (
+			name, dataType   string
+			charLen          int64
+			precision, scale int
+		)
+		if err := rows.Scan(&name, &dataType, &charLen, &precision, &scale); err != nil {
+			return nil, err
+		}
+		out[strings.ToUpper(name)] = describeOracleColumn(dataType, charLen, precision, scale)
+	}
+	return out, rows.Err()
+}
+
+// describeOracleColumn 把数据字典的类型信息还原成与 oracleType 输出可比的规范定义。
+// 只需覆盖 oracleType 可能产出的形态，其余按数据字典原文返回（CLOB/BLOB/BINARY_DOUBLE…）。
+func describeOracleColumn(dataType string, charLen int64, precision, scale int) string {
+	t := strings.ToUpper(strings.TrimSpace(dataType))
+	switch t {
+	case "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR":
+		if charLen > 0 {
+			return fmt.Sprintf("%s(%d)", t, charLen)
+		}
+		return t
+	case "NUMBER":
+		if precision > 0 {
+			if scale > 0 {
+				return fmt.Sprintf("NUMBER(%d,%d)", precision, scale)
+			}
+			return fmt.Sprintf("NUMBER(%d,0)", precision)
+		}
+		return "NUMBER"
+	case "TIMESTAMP":
+		// oracleType 建表统一用不带精度的 TIMESTAMP，比较时也按同一形态。
+		return "TIMESTAMP"
+	default:
+		return t
+	}
 }
 
 // oracleType 将源数据库列类型（典型为 MySQL 类型名）映射为 Oracle 列类型定义。

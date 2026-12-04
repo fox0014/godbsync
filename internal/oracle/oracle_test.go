@@ -298,3 +298,54 @@ func TestSplitOwnerTable(t *testing.T) {
 		t.Errorf("无 owner 时应为空, got %q / %q", o, n)
 	}
 }
+
+// 建表（oracleType）与结构预检（describeOracleColumn 读数据字典）必须产出同一份定义。
+// 一旦不一致，GenerateAlter 会把目标表所有列都判为「需 MODIFY」，整库同步前预检恒失败。
+// 这是 mysql2oracle CI 报「5 张表全部结构不一致」的回归测试。
+func TestDescribeOracleColumn_MatchesGenerateCreate(t *testing.T) {
+	tests := []struct {
+		src       types.Column
+		dictType  string // all_tab_columns.data_type
+		charLen   int64  // all_tab_columns.char_length（字符数，非 DATA_LENGTH 字节数）
+		precision int    // all_tab_columns.data_precision
+		scale     int    // all_tab_columns.data_scale
+	}{
+		{types.Column{DBType: "BIGINT"}, "NUMBER", 0, 19, 0},
+		{types.Column{DBType: "INT"}, "NUMBER", 0, 10, 0},
+		{types.Column{DBType: "TINYINT", Length: 1}, "NUMBER", 0, 1, 0},
+		{types.Column{DBType: "DECIMAL", Precision: 18, Scale: 4}, "NUMBER", 0, 18, 4},
+		{types.Column{DBType: "VARCHAR", Length: 100}, "VARCHAR2", 100, 0, 0},
+		// MySQL 源端 Length 恒为 0（go-sql-driver 未实现 Length），建表退化为 VARCHAR2(4000)
+		{types.Column{DBType: "VARCHAR"}, "VARCHAR2", 4000, 0, 0},
+		{types.Column{DBType: "CHAR", Length: 8}, "CHAR", 8, 0, 0},
+		{types.Column{DBType: "TEXT"}, "CLOB", 0, 0, 0},
+		{types.Column{DBType: "BLOB"}, "BLOB", 0, 0, 0},
+		{types.Column{DBType: "DOUBLE"}, "BINARY_DOUBLE", 0, 0, 0},
+		{types.Column{DBType: "FLOAT"}, "BINARY_FLOAT", 0, 0, 0},
+		{types.Column{DBType: "DATETIME"}, "TIMESTAMP", 0, 0, 0},
+	}
+	ver := oracleVersion{major: 12}
+	for _, tt := range tests {
+		created, err := oracleType(tt.src, ver)
+		if err != nil {
+			t.Fatalf("oracleType(%s) error: %v", tt.src.DBType, err)
+		}
+		readBack := describeOracleColumn(tt.dictType, tt.charLen, tt.precision, tt.scale)
+		if readBack != created {
+			t.Errorf("%s: 建表定义=%q，数据字典反解=%q（两者必须一致，否则预检误报）",
+				tt.src.DBType, created, readBack)
+		}
+	}
+}
+
+// 目标端独有的类型必须能被描述出非空定义，而不是空串。
+// 空串会让 GenerateAlter 无条件进入 MODIFY 分支（原 bug 的表现）。
+func TestDescribeOracleColumn_NativeTypesNeverEmpty(t *testing.T) {
+	cases := []string{"NUMBER", "CLOB", "NCLOB", "BLOB", "BINARY_DOUBLE",
+		"BINARY_FLOAT", "DATE", "TIMESTAMP", "RAW", "LONG"}
+	for _, c := range cases {
+		if got := describeOracleColumn(c, 0, 0, 0); got == "" {
+			t.Errorf("describeOracleColumn(%s) 返回空串，会使结构预检误报", c)
+		}
+	}
+}
