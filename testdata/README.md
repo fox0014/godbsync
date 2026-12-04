@@ -82,6 +82,11 @@ bash testdata/local/run.sh down
 3. **`T_MODERN` 的 `JSON` 列**：源 8.0 读出的 JSON 是规范化后的文本，
    5.5 目标降级为 LONGTEXT 存原文，两边格式可能不同。
 
+> 上面第 3 条与微秒一样属于**预期降级**，不应让 CI 红。`mysql-modern.sql` 的 `D`
+> 列故意用整秒值避开 `validate` 的纯值比对；真正的降级验证由 `mysql-versions`
+> job 里的「断言 DDL 降级结果」步骤直接查目标端列定义完成（JSON/LONGTEXT、
+> DATETIME(6)/DATETIME、0900/general_ci 三项，阈值见 `internal/mysql/mysql.go`）。
+
 ## 改种子数据的纪律
 
 四份 `seed/*.sql` 必须保持**同名、同列序、同语义类型**。任何一处改动都要同步另外三份，

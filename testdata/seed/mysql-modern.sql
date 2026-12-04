@@ -9,6 +9,11 @@
 --   utf8mb4_0900_ai_ci      → <8.0 降为 utf8mb4_general_ci
 --   DATETIME(6)             → <5.6.4 去掉微秒参数
 --   表级 COLLATE=0900       → 同上，随字符集一起降级
+--
+-- 注意：D 列的种子值【故意用整秒】（.000000），不写微秒。
+-- 因为目标 5.5/5.6 会把 DATETIME(6) 降为 DATETIME，微秒被截断是预期行为；
+-- 若种子带微秒，validate 的纯值比对会把预期降级误判成数据丢失。
+-- 精度降级改由 CI 里的 DDL 断言步骤直接检查目标端列定义来验证。
 -- ============================================================================
 
 DROP TABLE IF EXISTS T_MODERN;
@@ -23,7 +28,7 @@ CREATE TABLE T_MODERN (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='DDL 降级探针';
 
 INSERT INTO T_MODERN (ID, J, V, D, T) VALUES
-(1, '{"a": 1, "b": "中文"}', 'collation 0900 探针', '2024-05-06 07:08:09.123456', '普通文本'),
+(1, '{"a": 1, "b": "中文"}', 'collation 0900 探针', '2024-05-06 07:08:09.000000', '普通文本'),
 (2, '[1, 2, 3]', '第二行', '2024-05-06 07:08:09.000000', NULL),
 (3, NULL, NULL, NULL, NULL);
 

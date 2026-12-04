@@ -504,6 +504,50 @@ jobs:
           ./godbsync full     -config ci-downgrade.yaml
           ./godbsync validate -config ci-downgrade.yaml
 
+      # 精度/类型降级是【预期行为】，validate 的纯值比对无法感知目标列被降级过，
+      # 故种子数据用整秒避开误报，改在这里直接断言目标端真实列定义。
+      # 阈值见 internal/mysql/mysql.go：JSON<5.7、DATETIME(6)<5.6.4、0900<8.0。
+      - name: 断言 DDL 降级结果
+        env:
+          DST_CID: ${{ job.services.dst.id }}
+          TAG: ${{ matrix.tag }}
+        run: |
+          set -euo pipefail
+          rows=$(docker exec "$DST_CID" mysql -uroot -p"$DB_PASS" -N -B dstdb \
+            -e "SELECT COLUMN_NAME, DATA_TYPE, IFNULL(CAST(DATETIME_PRECISION AS CHAR),'0'), IFNULL(COLLATION_NAME,'') \
+                FROM INFORMATION_SCHEMA.COLUMNS \
+                WHERE TABLE_SCHEMA='dstdb' AND TABLE_NAME='T_MODERN' \
+                  AND COLUMN_NAME IN ('D','J','V') ORDER BY COLUMN_NAME" 2>/dev/null)
+          printf '%s\n' "$rows"
+          field() { # 列名 字段序号(2=类型 3=精度 4=排序规则)
+            printf '%s\n' "$rows" | awk -F'\t' -v n="$1" -v k="$2" '$1==n {print $k; exit}'
+          }
+
+          d_type=$(field D 2); d_prec=$(field D 3)
+          j_type=$(field J 2); v_coll=$(field V 4)
+          case "$TAG" in
+            8.0) want_d_prec=6; want_j=json;     want_v=utf8mb4_0900_ai_ci ;;
+            5.7) want_d_prec=6; want_j=json;     want_v=utf8mb4_general_ci ;;
+            5.6) want_d_prec=6; want_j=longtext; want_v=utf8mb4_general_ci ;;
+            5.5) want_d_prec=0; want_j=longtext; want_v=utf8mb4_general_ci ;;
+            *) echo "未知版本 $TAG"; exit 1 ;;
+          esac
+
+          fail=0
+          check() { # 名称 实际 期望
+            if [ "$2" != "$3" ]; then
+              echo "::error::[$TAG] $1 实际=[$2] 期望=[$3]"
+              fail=1
+            else
+              echo "[$TAG] $1 OK: $2"
+            fi
+          }
+          check "D 列类型"       "$d_type" "datetime"
+          check "D 列微秒精度"   "$d_prec" "$want_d_prec"
+          check "J 列类型"       "$j_type" "$want_j"
+          check "V 列排序规则"   "$v_coll" "$want_v"
+          exit "$fail"
+
       - name: 打印目标端实际建出来的 DDL（降级是否生效，一眼可见）
         if: always()
         env:
