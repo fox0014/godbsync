@@ -323,6 +323,10 @@ func TestDescribeOracleColumn_MatchesGenerateCreate(t *testing.T) {
 		{types.Column{DBType: "DOUBLE"}, "BINARY_DOUBLE", 0, 0, 0},
 		{types.Column{DBType: "FLOAT"}, "BINARY_FLOAT", 0, 0, 0},
 		{types.Column{DBType: "DATETIME"}, "TIMESTAMP", 0, 0, 0},
+		// Oracle 数据字典对 TIMESTAMP 列返回带默认精度的 TIMESTAMP(6)，
+		// 若不做归一化，结构预检会把每个时间列都误判成不一致。
+		{types.Column{DBType: "DATETIME"}, "TIMESTAMP(6)", 0, 0, 0},
+		{types.Column{DBType: "DATE"}, "TIMESTAMP(9)", 0, 0, 0},
 	}
 	ver := oracleVersion{major: 12}
 	for _, tt := range tests {
@@ -346,6 +350,26 @@ func TestDescribeOracleColumn_NativeTypesNeverEmpty(t *testing.T) {
 	for _, c := range cases {
 		if got := describeOracleColumn(c, 0, 0, 0); got == "" {
 			t.Errorf("describeOracleColumn(%s) 返回空串，会使结构预检误报", c)
+		}
+	}
+}
+
+// 带时区的 TIMESTAMP 与不带时区的 TIMESTAMP 并不等价，不能被归一化掉，
+// 否则真实的结构差异会被预检静默放过。
+func TestDescribeOracleColumn_KeepsTimeZoneTypes(t *testing.T) {
+	cases := map[string]string{
+		"TIMESTAMP(6) WITH TIME ZONE":       "TIMESTAMP(6) WITH TIME ZONE",
+		"TIMESTAMP(6) WITH LOCAL TIME ZONE": "TIMESTAMP(6) WITH LOCAL TIME ZONE",
+	}
+	for in, want := range cases {
+		if got := describeOracleColumn(in, 0, 0, 0); got != want {
+			t.Errorf("describeOracleColumn(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// 纯 TIMESTAMP(n) 归一为 TIMESTAMP
+	for _, in := range []string{"TIMESTAMP(6)", "TIMESTAMP(9)", "TIMESTAMP"} {
+		if got := describeOracleColumn(in, 0, 0, 0); got != "TIMESTAMP" {
+			t.Errorf("describeOracleColumn(%q) = %q, want TIMESTAMP", in, got)
 		}
 	}
 }

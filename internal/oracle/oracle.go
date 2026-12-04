@@ -575,6 +575,14 @@ func describeOracleColumn(dataType string, charLen int64, precision, scale int) 
 		// oracleType 建表统一用不带精度的 TIMESTAMP，比较时也按同一形态。
 		return "TIMESTAMP"
 	default:
+		// Oracle 的 ALL_TAB_COLUMNS.DATA_TYPE 会把 TIMESTAMP 的默认精度写进类型名
+		// （TIMESTAMP(6)），而 oracleType 建表输出的是不带精度的 TIMESTAMP。
+		// 两者语义相同，必须归一化，否则结构预检会把每个时间列都判成不一致。
+		// 注意只归一「纯 TIMESTAMP(n)」：TIMESTAMP(6) WITH TIME ZONE 等带时区的
+		// 形态与 TIMESTAMP 并不等价，保持原文以便预检如实报差异。
+		if strings.HasPrefix(t, "TIMESTAMP(") && strings.HasSuffix(t, ")") {
+			return "TIMESTAMP"
+		}
 		return t
 	}
 }
