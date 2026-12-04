@@ -314,3 +314,43 @@ func TestSplitPgSchemaTable(t *testing.T) {
 		}
 	}
 }
+
+// 目标表由 quotePg 建出（"T_ANCHOR" 保留大写），裸名会被 PG 折叠为小写
+// t_anchor 而报 relation does not exist。GenerateAlter 走 writerTableColumns，
+// 必须优先使用引用名；源表则相反，优先裸名（多为未加引号建出的小写表）。
+func TestPgColumnRefCandidates(t *testing.T) {
+	cases := []struct {
+		table        string
+		preferQuoted bool
+		want         []string
+	}{
+		{"T_ANCHOR", true, []string{`"T_ANCHOR"`, "T_ANCHOR"}},
+		{"T_ANCHOR", false, []string{"T_ANCHOR", `"T_ANCHOR"`}},
+		{"public.T_ANCHOR", true, []string{`"public"."T_ANCHOR"`, "public.T_ANCHOR"}},
+		{"public.T_ANCHOR", false, []string{"public.T_ANCHOR", `"public"."T_ANCHOR"`}},
+	}
+	for _, c := range cases {
+		got := pgColumnRefCandidates(c.table, c.preferQuoted)
+		if len(got) != len(c.want) {
+			t.Fatalf("%s preferQuoted=%v: got %v, want %v", c.table, c.preferQuoted, got, c.want)
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Errorf("%s preferQuoted=%v: ref[%d]=%q, want %q", c.table, c.preferQuoted, i, got[i], c.want[i])
+			}
+		}
+	}
+}
+
+// quotePg 对 schema.table 逐段引用，任一引用形式都必须是合法 SQL 标识符。
+func TestQuotePgSegments(t *testing.T) {
+	cases := map[string]string{
+		"T_ANCHOR":        `"T_ANCHOR"`,
+		"public.T_ANCHOR": `"public"."T_ANCHOR"`,
+	}
+	for in, want := range cases {
+		if got := quotePg(in); got != want {
+			t.Errorf("quotePg(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

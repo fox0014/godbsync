@@ -140,15 +140,24 @@ func Open(dsn string) (*sql.DB, error) {
 // PostgreSQL 的 ColumnTypes().DatabaseTypeName() 返回内部类型名（如 INT4/NUMERIC/TIMESTAMPTZ/UUID），
 // 这些名字正是目标端类型映射函数（mysqlType/oracleType/sqlserverType）需要识别的来源。
 func readerTableColumns(db *sql.DB, tableRef string) ([]types.Column, error) {
-	rows, err := db.Query(fmt.Sprintf("SELECT * FROM %s WHERE 1=0", tableRef))
+	// 源表通常是未加引号建的（PG 折叠为小写），优先用裸名；若源表以双引号
+	// 建出大写名，裸名查不到，回退到逐段引用。
+	return readColumnsWithFallback(db, tableRef, tableRef, false)
+}
+
+// readTableColumnsVia 执行 SELECT * FROM <fromRef> WHERE 1=0 读取列元数据。
+// fromRef 是已拼好的 FROM 引用；infoRef 是未加引号的 schema.table 裸名，
+// 仅用于 information_schema 回填（见 enrichColumnsNullableFromInfoSchema）。
+func readTableColumnsVia(db *sql.DB, fromRef, infoRef string) ([]types.Column, error) {
+	rows, err := db.Query(fmt.Sprintf("SELECT * FROM %s WHERE 1=0", fromRef))
 	if err != nil {
-		return nil, fmt.Errorf("读取表 %s 列元数据失败: %w", tableRef, err)
+		return nil, fmt.Errorf("读取表 %s 列元数据失败: %w", fromRef, err)
 	}
 	defer rows.Close()
 
 	cts, err := rows.ColumnTypes()
 	if err != nil {
-		return nil, fmt.Errorf("获取表 %s 列类型失败: %w", tableRef, err)
+		return nil, fmt.Errorf("获取表 %s 列类型失败: %w", fromRef, err)
 	}
 	cols := make([]types.Column, 0, len(cts))
 	for _, ct := range cts {
@@ -166,15 +175,54 @@ func readerTableColumns(db *sql.DB, tableRef string) ([]types.Column, error) {
 		cols = append(cols, c)
 	}
 	if len(cols) == 0 {
-		return nil, fmt.Errorf("表 %s 未返回任何列，请确认表名是否正确", tableRef)
+		return nil, fmt.Errorf("表 %s 未返回任何列，请确认表名是否正确", fromRef)
 	}
 	// lib/pq v1.10.9 未实现 driver.RowsColumnTypeNullable，上面的 ct.Nullable()
 	// 恒返回 ok=false，导致所有列 Nullable=false（NOT NULL）。若不及修正，
 	// 目标端建表会把可空列也建成 NOT NULL，源端含 NULL 的行写入时报
 	// "Column cannot be null"（pg2mysql CI 的 T_TYPES.c_bin 即此问题）。
 	// 用 information_schema.columns 回填 is_nullable，与 MySQL 源的同名辅助函数对齐。
-	enrichColumnsNullableFromInfoSchema(db, tableRef, cols)
+	enrichColumnsNullableFromInfoSchema(db, infoRef, cols)
 	return cols, nil
+}
+
+// writerTableColumns 读取 PostgreSQL 目标表现有列。
+//
+// 目标表由 pgGenerateCreate 用 quotePg 建出（如 "T_ANCHOR"，双引号保留大小写），
+// 而裸名 T_ANCHOR 会被 PG 折叠为 t_anchor，导致 relation does not exist。
+// 故 FROM 子句必须同样引用；若目标表是用户手工建的未加引号小写表（t_anchor），
+// 引用名会查不到，此时回退裸名——TableExists 用 LOWER 比较，两种表名都可能存在。
+func writerTableColumns(db *sql.DB, table string) ([]types.Column, error) {
+	return readColumnsWithFallback(db, table, table, true)
+}
+
+// readColumnsWithFallback 依次尝试 preferred 与备选引用读取列元数据。
+// infoRef 始终传未加引号的裸名，供 information_schema 回填使用。
+func readColumnsWithFallback(db *sql.DB, table, infoRef string, preferQuoted bool) ([]types.Column, error) {
+	var firstErr error
+	for _, ref := range pgColumnRefCandidates(table, preferQuoted) {
+		cols, err := readTableColumnsVia(db, ref, infoRef)
+		if err == nil {
+			return cols, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return nil, firstErr
+}
+
+// pgColumnRefCandidates 返回列元数据读取的候选 FROM 引用，按尝试顺序排列。
+//
+// PostgreSQL 会把未加引号的标识符折叠为小写：godbsync 建目标表用 quotePg
+// （"T_ANCHOR" 保留大写），而源表通常未加引号建出（折叠为 t_anchor）。
+// 两种建表习惯都可能存在，故按调用方角色决定优先顺序，失败再回退另一种。
+func pgColumnRefCandidates(table string, preferQuoted bool) []string {
+	bare, quoted := table, quotePg(table)
+	if preferQuoted {
+		return []string{quoted, bare}
+	}
+	return []string{bare, quoted}
 }
 
 // enrichColumnsNullableFromInfoSchema 从 information_schema.columns 回填列的 is_nullable。
@@ -743,7 +791,7 @@ func pgGenerateCreate(db *sql.DB, table string, cols []types.Column, pk []string
 // 目标多出而源没有的列不参与（避免误删业务列）。只读目标库、不执行 DDL。
 // 返回空字符串表示结构一致。供整库同步前结构预检：发现不一致由调用方打印并退出。
 func (w *Writer) GenerateAlter(db *sql.DB, table string, srcCols []types.Column) (string, error) {
-	tgtCols, err := readerTableColumns(db, table)
+	tgtCols, err := writerTableColumns(db, table)
 	if err != nil {
 		return "", fmt.Errorf("读取目标表 %s 现有列失败: %w", table, err)
 	}
