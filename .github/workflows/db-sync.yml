@@ -513,23 +513,26 @@ jobs:
           TAG: ${{ matrix.tag }}
         run: |
           set -euo pipefail
+          # MySQL 5.5 的 INFORMATION_SCHEMA.COLUMNS 没有 DATETIME_PRECISION 列
+          # （5.6.4 才引入），查它会报 Unknown column 并在 set -e 下静默终止。
+          # 改用所有版本都有的 COLUMN_TYPE：同时承载类型与精度（datetime(6) / datetime、
+          # json / longtext），一条查询覆盖四个版本。
           rows=$(docker exec "$DST_CID" mysql -uroot -p"$DB_PASS" -N -B dstdb \
-            -e "SELECT COLUMN_NAME, DATA_TYPE, IFNULL(CAST(DATETIME_PRECISION AS CHAR),'0'), IFNULL(COLLATION_NAME,'') \
+            -e "SELECT COLUMN_NAME, COLUMN_TYPE, IFNULL(COLLATION_NAME,'') \
                 FROM INFORMATION_SCHEMA.COLUMNS \
                 WHERE TABLE_SCHEMA='dstdb' AND TABLE_NAME='T_MODERN' \
                   AND COLUMN_NAME IN ('D','J','V') ORDER BY COLUMN_NAME" 2>/dev/null)
           printf '%s\n' "$rows"
-          field() { # 列名 字段序号(2=类型 3=精度 4=排序规则)
+          field() { # 列名 字段序号(2=COLUMN_TYPE 3=排序规则)
             printf '%s\n' "$rows" | awk -F'\t' -v n="$1" -v k="$2" '$1==n {print $k; exit}'
           }
 
-          d_type=$(field D 2); d_prec=$(field D 3)
-          j_type=$(field J 2); v_coll=$(field V 4)
+          d_type=$(field D 2); j_type=$(field J 2); v_coll=$(field V 3)
           case "$TAG" in
-            8.0) want_d_prec=6; want_j=json;     want_v=utf8mb4_0900_ai_ci ;;
-            5.7) want_d_prec=6; want_j=json;     want_v=utf8mb4_general_ci ;;
-            5.6) want_d_prec=6; want_j=longtext; want_v=utf8mb4_general_ci ;;
-            5.5) want_d_prec=0; want_j=longtext; want_v=utf8mb4_general_ci ;;
+            8.0) want_d='datetime(6)'; want_j='json';     want_v=utf8mb4_0900_ai_ci ;;
+            5.7) want_d='datetime(6)'; want_j='json';     want_v=utf8mb4_general_ci ;;
+            5.6) want_d='datetime(6)'; want_j='longtext'; want_v=utf8mb4_general_ci ;;
+            5.5) want_d='datetime';    want_j='longtext'; want_v=utf8mb4_general_ci ;;
             *) echo "未知版本 $TAG"; exit 1 ;;
           esac
 
@@ -542,8 +545,7 @@ jobs:
               echo "[$TAG] $1 OK: $2"
             fi
           }
-          check "D 列类型"       "$d_type" "datetime"
-          check "D 列微秒精度"   "$d_prec" "$want_d_prec"
+          check "D 列类型/精度" "$d_type" "$want_d"
           check "J 列类型"       "$j_type" "$want_j"
           check "V 列排序规则"   "$v_coll" "$want_v"
           exit "$fail"
