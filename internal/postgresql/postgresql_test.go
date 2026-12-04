@@ -274,3 +274,43 @@ func indexOf(s, sub string) int {
 	}
 	return -1
 }
+
+// lib/pq 未实现 ColumnTypeNullable，可空性靠 information_schema.columns 回填。
+// YES/NO 必须正确映射；未知值按 NOT NULL（零值）处理，避免把非空列误建成可空。
+func TestPgInfoNullableToBool(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"YES", true},
+		{"yes", true},
+		{" Yes ", true},
+		{"NO", false},
+		{"no", false},
+		{"", false},
+		{"UNKNOWN", false},
+	}
+	for _, c := range cases {
+		if got := pgInfoNullableToBool(c.in); got != c.want {
+			t.Errorf("pgInfoNullableToBool(%q) = %v, want %v", c.in, got, c.want)
+		}
+	}
+}
+
+// splitPgSchemaTable 必须能从 SourceRef 构造的 schema.table 中拆出小写比较用的两部分，
+// 否则 information_schema 查询会因 schema/table 不匹配而回填失败。
+func TestSplitPgSchemaTable(t *testing.T) {
+	cases := []struct {
+		ref, schema, name string
+	}{
+		{"public.T_ANCHOR", "public", "T_ANCHOR"},
+		{"myschema.t_types", "myschema", "t_types"},
+		{"T_ANCHOR", "", "T_ANCHOR"},
+	}
+	for _, c := range cases {
+		s, n := splitPgSchemaTable(c.ref)
+		if s != c.schema || n != c.name {
+			t.Errorf("splitPgSchemaTable(%q) = (%q,%q), want (%q,%q)", c.ref, s, n, c.schema, c.name)
+		}
+	}
+}

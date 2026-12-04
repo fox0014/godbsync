@@ -168,7 +168,58 @@ func readerTableColumns(db *sql.DB, tableRef string) ([]types.Column, error) {
 	if len(cols) == 0 {
 		return nil, fmt.Errorf("表 %s 未返回任何列，请确认表名是否正确", tableRef)
 	}
+	// lib/pq v1.10.9 未实现 driver.RowsColumnTypeNullable，上面的 ct.Nullable()
+	// 恒返回 ok=false，导致所有列 Nullable=false（NOT NULL）。若不及修正，
+	// 目标端建表会把可空列也建成 NOT NULL，源端含 NULL 的行写入时报
+	// "Column cannot be null"（pg2mysql CI 的 T_TYPES.c_bin 即此问题）。
+	// 用 information_schema.columns 回填 is_nullable，与 MySQL 源的同名辅助函数对齐。
+	enrichColumnsNullableFromInfoSchema(db, tableRef, cols)
 	return cols, nil
+}
+
+// enrichColumnsNullableFromInfoSchema 从 information_schema.columns 回填列的 is_nullable。
+// 尽力而为：查询失败、schema 缺省或列名不匹配时保持基础元数据不变。
+//
+// 列名大小写：PG 未加引号的标识符会折叠为小写，而 syncer 传入的是 UPPER(name)，
+// 故用 LOWER 比较（与 readerPrimaryKey 一致）。schema 为空时按 PG 默认 public 处理。
+func enrichColumnsNullableFromInfoSchema(db *sql.DB, tableRef string, cols []types.Column) {
+	schema, table := splitPgSchemaTable(tableRef)
+	if schema == "" {
+		schema = "public"
+	}
+	if table == "" {
+		return
+	}
+	rows, err := db.Query(`SELECT column_name, is_nullable
+		FROM information_schema.columns
+		WHERE LOWER(table_schema) = LOWER($1) AND LOWER(table_name) = LOWER($2)`,
+		schema, table)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	idx := make(map[string]int, len(cols))
+	for i, c := range cols {
+		idx[strings.ToLower(c.Name)] = i
+	}
+	for rows.Next() {
+		var name, nullable string
+		if err := rows.Scan(&name, &nullable); err != nil {
+			return
+		}
+		i, ok := idx[strings.ToLower(name)]
+		if !ok {
+			continue
+		}
+		cols[i].Nullable = pgInfoNullableToBool(nullable)
+	}
+}
+
+// pgInfoNullableToBool 把 information_schema.columns.is_nullable 的 'YES'/'NO' 转为 bool。
+// 未知值按 NOT NULL（false）处理，与 types.Column 零值一致。
+func pgInfoNullableToBool(s string) bool {
+	return strings.EqualFold(strings.TrimSpace(s), "YES")
 }
 
 // readerPrimaryKey 查询 PostgreSQL 源表主键（按 ordinal_position 排序）。
