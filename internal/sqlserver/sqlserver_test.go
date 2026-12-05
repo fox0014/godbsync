@@ -380,3 +380,53 @@ func TestQuoteID(t *testing.T) {
 		t.Errorf("quoteID(dbo.users) = %q, want [dbo].[users]", got)
 	}
 }
+
+// ---- sqlServerDBType ----
+
+// SQL Server 的 FLOAT 恒为 8 字节（4 字节由驱动报成 REAL），必须规整成 DOUBLE，
+// 否则 SQL Server 源端的浮点列在 Oracle/PG 目标端会被降级为单精度而丢有效位。
+func TestSQLServerDBType_NormalizesFloat(t *testing.T) {
+	cases := map[string]string{
+		"FLOAT":            "DOUBLE",
+		"float":            "DOUBLE",
+		"REAL":             "REAL",
+		"DATETIME2":        "DATETIME2",
+		"NVARCHAR":         "NVARCHAR",
+		"UNIQUEIDENTIFIER": "UNIQUEIDENTIFIER",
+	}
+	for in, want := range cases {
+		if got := sqlServerDBType(in); got != want {
+			t.Errorf("sqlServerDBType(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// 规整后仍要能落成 SQL Server 自己的双精度定义（自建自同步场景）。
+	if got, err := sqlserverType(types.Column{DBType: sqlServerDBType("FLOAT")}); err != nil || got != "FLOAT(53)" {
+		t.Errorf("规整后的 FLOAT 应生成 FLOAT(53), got %q (err=%v)", got, err)
+	}
+	// 数值水位列判定也要认 DOUBLE，否则水位会按字符串回传。
+	if !isSQLServerNumericType("DOUBLE") {
+		t.Error("DOUBLE 应被识别为数值类型")
+	}
+}
+
+// mysql2sqlserver 结构预检（GenerateAlter）的浮点误报回归：
+// 源 MySQL DOUBLE → want=FLOAT(53)；目标 SQL Server FLOAT(53) 列由 go-mssqldb
+// 上报为 FLOAT，必须经 sqlServerDBType 规整成 DOUBLE 再走 sqlserverType，
+// 否则 have=REAL、want=FLOAT(53) 会误生成 ALTER COLUMN。
+// CI mysql2sqlserver 的 T_TYPES.C_FLOAT 即此场景。
+func TestGenerateAlter_Float53NoFalsePositive(t *testing.T) {
+	want, err := sqlserverType(types.Column{DBType: "DOUBLE", Name: "C_FLOAT"})
+	if err != nil {
+		t.Fatalf("源列映射失败: %v", err)
+	}
+	if want != "FLOAT(53)" {
+		t.Fatalf("源 DOUBLE 应映射为 FLOAT(53), got %q", want)
+	}
+	have, err := sqlserverType(types.Column{DBType: sqlServerDBType("FLOAT"), Name: "C_FLOAT"})
+	if err != nil {
+		t.Fatalf("目标列映射失败: %v", err)
+	}
+	if have != want {
+		t.Errorf("目标 FLOAT(53) 列读回后应与源 DOUBLE 映射一致: have=%q want=%q（会误生成 ALTER）", have, want)
+	}
+}

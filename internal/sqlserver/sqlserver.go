@@ -132,6 +132,23 @@ func Open(dsn string) (*sql.DB, error) {
 	return db, nil
 }
 
+// sqlServerDBType 把 go-mssqldb 上报的类型名规整为方言内无歧义的名称。
+//
+// 目前只需改写 FLOAT：SQL Server 的 FLOAT(n) 在 n≤24 时实际存 4 字节、n>24（默认 53）
+// 存 8 字节，驱动按存储宽度分别上报 REAL 与 FLOAT —— 即 SQL Server 语境下
+// 「FLOAT」恒为双精度。而 MySQL 的 FLOAT 是单精度，两边同名不同义。
+//
+// 若原样把 FLOAT 交给下游类型映射，只能二选一：oracleType 会建成 BINARY_FLOAT、
+// pgType 会建成 REAL，SQL Server 的浮点列因此在目标端被降成单精度，
+// 微秒/有效位级别的差异会在 validate 逐列比对里暴露成「内容不一致」。
+// 驱动既然已经用 REAL 表示 4 字节，这里把 FLOAT 统一写成 DOUBLE 即是无歧义的「8 字节」。
+func sqlServerDBType(name string) string {
+	if strings.EqualFold(name, "FLOAT") {
+		return "DOUBLE"
+	}
+	return name
+}
+
 // readerTableColumns 通过 "SELECT * FROM <ref> WHERE 1=0" 获取列元数据。
 func readerTableColumns(db *sql.DB, tableRef string) ([]types.Column, error) {
 	rows, err := db.Query(fmt.Sprintf("SELECT * FROM %s WHERE 1=0", tableRef))
@@ -146,7 +163,7 @@ func readerTableColumns(db *sql.DB, tableRef string) ([]types.Column, error) {
 	}
 	cols := make([]types.Column, 0, len(cts))
 	for _, ct := range cts {
-		c := types.Column{Name: ct.Name(), DBType: ct.DatabaseTypeName()}
+		c := types.Column{Name: ct.Name(), DBType: sqlServerDBType(ct.DatabaseTypeName())}
 		if length, ok := ct.Length(); ok {
 			c.Length = length
 		}
@@ -294,7 +311,9 @@ func isSQLServerNumericType(dbType string) bool {
 	}
 	switch base {
 	case "INT", "BIGINT", "SMALLINT", "TINYINT", "DECIMAL", "NUMERIC",
-		"MONEY", "SMALLMONEY", "FLOAT", "REAL", "BIT":
+		"MONEY", "SMALLMONEY", "FLOAT", "REAL", "BIT", "DOUBLE":
+		// DOUBLE 是 sqlServerDBType 对 SQL Server FLOAT（8 字节）的规整结果，
+		// 必须同时视为数值类型，否则数值型水位列会被当成字符串原样回传。
 		return true
 	}
 	return false

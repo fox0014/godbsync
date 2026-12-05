@@ -178,6 +178,62 @@ func TestOracleType_Mapping(t *testing.T) {
 	}
 }
 
+// SQL Server 作为源端时，go-mssqldb 的 ColumnTypeDatabaseTypeName 返回的类型名
+// （见 go-mssqldb types.go 的 makeGoLangTypeName）必须全部能映射，否则 init 直接失败：
+//   - DATETIME2：CI 的 sqlserver2oracle 报「未知源类型: DATETIME2（列 UPDATED_AT）」。
+//   - VARBINARY：同一次运行里紧跟在后面的未知类型（T_TYPES.C_BIN）。
+//
+// Length 取驱动实际返回值（NVARCHAR 为字符数，MAX 类型为 2147483645 量级）。
+func TestOracleType_SQLServerSource(t *testing.T) {
+	const maxLen = 2147483645 // VARBINARY(MAX)/VARCHAR(MAX) 由驱动上报的长度
+	tests := []struct {
+		col  types.Column
+		want string
+	}{
+		// 时间类型
+		{types.Column{DBType: "DATETIME2"}, "TIMESTAMP"},
+		{types.Column{DBType: "SMALLDATETIME"}, "TIMESTAMP"},
+		{types.Column{DBType: "DATETIMEOFFSET"}, "TIMESTAMP"},
+		{types.Column{DBType: "DATE"}, "TIMESTAMP"},
+		{types.Column{DBType: "TIME"}, "TIMESTAMP"},
+		// 字符串 / 大对象
+		{types.Column{DBType: "NVARCHAR", Length: 64}, "VARCHAR2(64)"},
+		{types.Column{DBType: "NVARCHAR", Length: 1073741822}, "CLOB"}, // NVARCHAR(MAX)
+		{types.Column{DBType: "VARCHAR", Length: 255}, "VARCHAR2(255)"},
+		{types.Column{DBType: "VARCHAR", Length: maxLen}, "CLOB"}, // VARCHAR(MAX)
+		{types.Column{DBType: "NCHAR", Length: 8}, "CHAR(8)"},
+		{types.Column{DBType: "NTEXT"}, "CLOB"},
+		{types.Column{DBType: "TEXT"}, "CLOB"},
+		{types.Column{DBType: "XML"}, "CLOB"},
+		// 二进制
+		{types.Column{DBType: "VARBINARY", Length: maxLen}, "BLOB"},
+		{types.Column{DBType: "BINARY", Length: 16}, "BLOB"},
+		{types.Column{DBType: "IMAGE"}, "BLOB"},
+		// 数值
+		{types.Column{DBType: "INT"}, "NUMBER(10,0)"},
+		{types.Column{DBType: "BIGINT"}, "NUMBER(19,0)"},
+		{types.Column{DBType: "SMALLINT"}, "NUMBER(5,0)"},
+		{types.Column{DBType: "TINYINT"}, "NUMBER(3,0)"},
+		{types.Column{DBType: "BIT"}, "NUMBER(3,0)"},
+		{types.Column{DBType: "DECIMAL", Precision: 38, Scale: 10}, "NUMBER(38,10)"},
+		{types.Column{DBType: "FLOAT"}, "BINARY_FLOAT"},
+		{types.Column{DBType: "REAL"}, "BINARY_DOUBLE"},
+		{types.Column{DBType: "MONEY"}, "NUMBER(19,4)"},
+		{types.Column{DBType: "SMALLMONEY"}, "NUMBER(10,4)"},
+		// 其他
+		{types.Column{DBType: "UNIQUEIDENTIFIER"}, "VARCHAR2(36)"},
+	}
+	for _, tt := range tests {
+		got, err := oracleType(tt.col, oracleVersion{major: 12})
+		if err != nil {
+			t.Fatalf("oracleType(%s, len=%d) error: %v", tt.col.DBType, tt.col.Length, err)
+		}
+		if got != tt.want {
+			t.Errorf("oracleType(%s, len=%d) = %q, want %q", tt.col.DBType, tt.col.Length, got, tt.want)
+		}
+	}
+}
+
 func TestOracleType_9iDegrade(t *testing.T) {
 	// 9i 无 BINARY_FLOAT/DOUBLE，FLOAT/DOUBLE 源列应自动降级为 NUMBER。
 	gotF, err := oracleType(types.Column{DBType: "FLOAT"}, oracleVersion{major: 9})
@@ -327,6 +383,16 @@ func TestDescribeOracleColumn_MatchesGenerateCreate(t *testing.T) {
 		// 若不做归一化，结构预检会把每个时间列都误判成不一致。
 		{types.Column{DBType: "DATETIME"}, "TIMESTAMP(6)", 0, 0, 0},
 		{types.Column{DBType: "DATE"}, "TIMESTAMP(9)", 0, 0, 0},
+		// SQL Server 源端新增映射的类型：字典形态必须与建表定义一致。
+		{types.Column{DBType: "DATETIME2"}, "TIMESTAMP(6)", 0, 0, 0},
+		{types.Column{DBType: "DATETIMEOFFSET"}, "TIMESTAMP(6)", 0, 0, 0},
+		{types.Column{DBType: "NVARCHAR", Length: 64}, "VARCHAR2", 64, 0, 0},
+		{types.Column{DBType: "NTEXT"}, "CLOB", 0, 0, 0},
+		{types.Column{DBType: "XML"}, "CLOB", 0, 0, 0},
+		{types.Column{DBType: "VARBINARY", Length: 2147483645}, "BLOB", 0, 0, 0},
+		{types.Column{DBType: "MONEY"}, "NUMBER", 0, 19, 4},
+		{types.Column{DBType: "SMALLMONEY"}, "NUMBER", 0, 10, 4},
+		{types.Column{DBType: "UNIQUEIDENTIFIER"}, "VARCHAR2", 36, 0, 0},
 	}
 	ver := oracleVersion{major: 12}
 	for _, tt := range tests {
@@ -371,5 +437,38 @@ func TestDescribeOracleColumn_KeepsTimeZoneTypes(t *testing.T) {
 		if got := describeOracleColumn(in, 0, 0, 0); got != "TIMESTAMP" {
 			t.Errorf("describeOracleColumn(%q) = %q, want TIMESTAMP", in, got)
 		}
+	}
+}
+
+// Oracle 目标端不生成 BOOLEAN 列，bool 源值（SQL Server BIT / PG BOOLEAN）必须在写入前
+// 转成 1/0，避免 go-ora 用 EncodeBool 的二进制格式绑定 NUMBER 列。
+func TestCoerceBoolToInt(t *testing.T) {
+	rows := [][]interface{}{
+		{int64(1), true, "x"},
+		{int64(2), false, nil},
+	}
+	got := coerceBoolToInt(rows)
+	if v, ok := got[0][1].(int64); !ok || v != 1 {
+		t.Errorf("true 应转为 int64(1), got %#v", got[0][1])
+	}
+	if v, ok := got[1][1].(int64); !ok || v != 0 {
+		t.Errorf("false 应转为 int64(0), got %#v", got[1][1])
+	}
+	// 非 bool 单元格保持原样（含 nil）
+	if got[0][0] != int64(1) || got[0][2] != "x" || got[1][2] != nil {
+		t.Errorf("非 bool 单元格被改动: %#v", got)
+	}
+	// 原入参不能被就地修改
+	if _, ok := rows[0][1].(bool); !ok {
+		t.Errorf("入参被就地修改，应复制后转换")
+	}
+}
+
+// 没有 bool 时不应复制行切片（大批量同步的热路径）。
+func TestCoerceBoolToInt_NoCopyWithoutBool(t *testing.T) {
+	rows := [][]interface{}{{int64(1), "a"}, {int64(2), nil}}
+	got := coerceBoolToInt(rows)
+	if len(got) != len(rows) || &got[0][0] != &rows[0][0] {
+		t.Errorf("无 bool 时应原样返回同一份切片，避免无谓分配")
 	}
 }

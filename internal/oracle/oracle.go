@@ -639,18 +639,34 @@ func oracleType(c types.Column, ver oracleVersion) (string, error) {
 			return "BINARY_DOUBLE", nil
 		}
 		return "NUMBER(38,15)", nil
-	case "DATE", "DATETIME", "TIMESTAMP", "TIME", "TIMESTAMPTZ":
+	case "DATE", "DATETIME", "DATETIME2", "SMALLDATETIME", "DATETIMEOFFSET",
+		"TIMESTAMP", "TIME", "TIMESTAMPTZ":
+		// SQL Server 的 DATETIME2 / SMALLDATETIME / DATETIMEOFFSET 与 MySQL、PG 的时间类型
+		// 一并落 TIMESTAMP：Oracle 没有独立的 TIME 类型，也没有与 TIMESTAMP 等价的
+		// 「带时区偏移」列类型，故与本函数对 TIMESTAMPTZ 的既有处理保持一致。
+		// DATETIME2 的微秒精度由 Oracle TIMESTAMP 默认的 6 位小数承载，不丢精度。
 		return "TIMESTAMP", nil
 	case "YEAR":
 		return "NUMBER(4,0)", nil
-	case "TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT", "CITEXT", "NAME":
+	case "TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT", "NTEXT", "CITEXT", "NAME", "XML":
+		// NTEXT / XML 是 SQL Server 源的类型名；Oracle 的 XMLTYPE 需要额外的对象类型支持，
+		// 统一按字符大对象落 CLOB，保证内容不截断。
 		return "CLOB", nil
-	case "BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB", "BYTEA":
+	case "BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB", "BYTEA",
+		"BINARY", "VARBINARY", "IMAGE":
+		// BINARY/VARBINARY/IMAGE 为 SQL Server 源的二进制类型；
+		// 驱动把 []byte 参数按 RAW 绑定，Oracle 会隐式转成 BLOB 写入（MySQL LONGBLOB→BLOB 已验证）。
 		return "BLOB", nil
 	case "JSON", "JSONB":
 		return "CLOB", nil
-	case "UUID":
+	case "UUID", "UNIQUEIDENTIFIER":
+		// SQL Server 的 uniqueidentifier 由 Normalize 转成 36 位规范 GUID 字符串。
 		return "VARCHAR2(36)", nil
+	case "MONEY":
+		// SQL Server money：4 位小数的定点数，范围 ±922337203685477.5808。
+		return "NUMBER(19,4)", nil
+	case "SMALLMONEY":
+		return "NUMBER(10,4)", nil
 	case "ENUM", "SET":
 		return "VARCHAR2(255)", nil
 	default:
@@ -703,6 +719,7 @@ func oracleBulkUpsert(ctx context.Context, db *sql.DB, target string, cols []str
 	if n == 0 {
 		return 0, nil
 	}
+	rows = coerceBoolToInt(rows)
 	perRow := len(cols)
 	if perRow == 0 {
 		return 0, fmt.Errorf("批量写入 %s 失败: 列数为空", target)
@@ -716,6 +733,50 @@ func oracleBulkUpsert(ctx context.Context, db *sql.DB, target string, cols []str
 		oracleLog.Warnf("Oracle 数组绑定写入失败，回退到传统行展开写法: %v", err)
 	}
 	return oracleBulkUpsertImpl(ctx, db, target, cols, rows, upsert, false)
+}
+
+// coerceBoolToInt 把驱动扫描出的 bool 单元格转成 int64 的 1/0。
+//
+// Oracle 目标端不会生成 BOOLEAN 列（bool 源列在 oracleType 里一律映射为 NUMBER），
+// 所以 bool 值在 Oracle 侧只可能是「1/0 的数值」语义。而 go-ora 对 bool 参数走的是
+// EncodeBool 的二进制编码（[]byte{1,1}），把它当 NUMBER 绑定依赖驱动内部格式，跨版本
+// 行为不确定；统一改成 int64 后走「数值绑定」这条已被 MySQL/PostgreSQL → Oracle
+// 充分验证过的路径，避免 SQL Server BIT / PostgreSQL BOOLEAN 源列写入时报错。
+//
+// 只有确实存在 bool 时才复制行切片，不对大批量同步增加无谓分配。
+func coerceBoolToInt(rows [][]interface{}) [][]interface{} {
+	found := false
+	for _, r := range rows {
+		for _, v := range r {
+			if _, ok := v.(bool); ok {
+				found = true
+				break
+			}
+		}
+		if found {
+			break
+		}
+	}
+	if !found {
+		return rows
+	}
+	out := make([][]interface{}, len(rows))
+	for i, r := range rows {
+		nr := make([]interface{}, len(r))
+		for j, v := range r {
+			if b, ok := v.(bool); ok {
+				if b {
+					nr[j] = int64(1)
+				} else {
+					nr[j] = int64(0)
+				}
+				continue
+			}
+			nr[j] = v
+		}
+		out[i] = nr
+	}
+	return out
 }
 
 // oracleBulkUpsertImpl 批量写入 Oracle 的实际实现。

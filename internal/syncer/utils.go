@@ -35,6 +35,14 @@ func valueKey(v interface{}) string {
 		return strconv.FormatFloat(f, 'g', -1, 64)
 	case string:
 		return x
+	case bool:
+		// 布尔列在跨库同步里常被映射成数值列（SQL Server BIT / PG BOOLEAN → Oracle NUMBER、
+		// MySQL TINYINT(1)），目标端读回来是 1/0。若这里用 "true"/"false"，既会让逐列比对
+		// 误报，也会让抽样校验和恒不相等（xorSum 不同即判一次不一致）。统一按 1/0 归一。
+		if x {
+			return "1"
+		}
+		return "0"
 	default:
 		return fmt.Sprintf("%v", v)
 	}

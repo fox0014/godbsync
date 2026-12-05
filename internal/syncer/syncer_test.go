@@ -294,6 +294,27 @@ func TestValuesEqual_NilVsEmptyString(t *testing.T) {
 	}
 }
 
+// 布尔列跨库后常以数值形态存在（SQL Server BIT / PG BOOLEAN → Oracle NUMBER、
+// MySQL TINYINT(1)），比对必须按 1/0 归一，否则逐列比对与抽样校验和都会误报。
+func TestValuesEqual_BoolVsNumeric(t *testing.T) {
+	if !valuesEqual(true, int64(1)) {
+		t.Error("true 与 1 应相等（布尔列被映射为数值列）")
+	}
+	if !valuesEqual(false, int64(0)) {
+		t.Error("false 与 0 应相等")
+	}
+	if !valuesEqual(true, "1") {
+		t.Error("true 与 \"1\" 应相等")
+	}
+	if valuesEqual(true, int64(0)) {
+		t.Error("true != 0")
+	}
+	// 两侧都是 bool 时仍要相等
+	if !valuesEqual(true, true) || valuesEqual(true, false) {
+		t.Error("bool 与 bool 比较结果不正确")
+	}
+}
+
 func TestValuesEqual_NumericViaFloat64(t *testing.T) {
 	// NUMBER(10,2) 列可能返回不同底层类型，但数值相同
 	if !valuesEqual(int64(100), "100") {
@@ -408,9 +429,12 @@ func TestValueKey_Float64(t *testing.T) {
 }
 
 func TestValueKey_Bool(t *testing.T) {
-	got := valueKey(true)
-	if got != "true" {
-		t.Errorf("bool → \"true\", got %q", got)
+	// 布尔列在目标端多以数值落库，归一为 1/0 才能与目标端读回的值对上。
+	if got := valueKey(true); got != "1" {
+		t.Errorf("true → \"1\", got %q", got)
+	}
+	if got := valueKey(false); got != "0" {
+		t.Errorf("false → \"0\", got %q", got)
 	}
 }
 
@@ -608,6 +632,32 @@ func TestRowChecksum_NilValues(t *testing.T) {
 	var zero [32]byte
 	if s == zero {
 		t.Error("含 nil 的校验和不应为零值")
+	}
+}
+
+// 布尔列源端扫出 bool（PG BOOLEAN / SQL Server BIT），目标端读回数值或字节串
+// （MySQL TINYINT(1)→[]byte("1")、Oracle NUMBER）。rowChecksum 与 valuesEqual
+// 共用 valueKey，必须同样归一，否则会出现「逐列比对通过但校验和不等」，
+// validate 仍会误报失败（CI pg2mysql 的 T_TYPES.c_bool 即此场景）。
+func TestRowChecksum_BoolVsNumeric(t *testing.T) {
+	key := []interface{}{int64(1)}
+	cases := []struct {
+		name string
+		a, b interface{}
+	}{
+		{"bool vs int64", true, int64(1)},
+		{"bool vs bytes", true, []byte("1")},
+		{"bool vs string", true, "1"},
+		{"false vs int64", false, int64(0)},
+		{"false vs bytes", false, []byte("0")},
+	}
+	for _, tc := range cases {
+		if got, want := rowChecksum(key, []interface{}{tc.a}), rowChecksum(key, []interface{}{tc.b}); got != want {
+			t.Errorf("%s 的校验和应相同: bool/数值归一失败", tc.name)
+		}
+	}
+	if rowChecksum(key, []interface{}{true}) == rowChecksum(key, []interface{}{false}) {
+		t.Error("true 与 false 的校验和必须不同")
 	}
 }
 
