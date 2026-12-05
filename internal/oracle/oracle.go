@@ -133,6 +133,35 @@ func Open(dsn string) (*sql.DB, error) {
 	return db, nil
 }
 
+// normalizeOracleDBType 把 go-ora 驱动上报的内部 TNSType 名归一为 Oracle 标准 SQL 类型名。
+//
+// go-ora 的 ColumnType.DatabaseTypeName() 返回的是驱动内部枚举名，而非标准类型名，
+// 主要出现在两类列上：
+//   - 浮点：BINARY_FLOAT/BINARY_DOUBLE 上报为 BFloat/BDouble/IBFloat/IBDouble；
+//   - LOB：INLINE 模式下 CLOB/BLOB 被驱动改写成 LongVarChar/LongRaw
+//     （见 go-ora command.go 的 writeDefine），非 INLINE 模式则是 OCIClobLocator/OCIBlobLocator。
+//
+// 若原样透传到 types.Column.DBType，目标方言的 DDL 映射会因不认识该名字而报
+// 「未知源类型」。在源端统一翻译一次，oracle 作源的所有方向都受益。
+// 非上述名字保持原样，避免误伤 OCIDATE 等其它由上层专门处理的内部名。
+func normalizeOracleDBType(dbType string) string {
+	base := dbType
+	if i := strings.Index(base, "("); i >= 0 {
+		base = base[:i]
+	}
+	switch strings.ToUpper(strings.TrimSpace(base)) {
+	case "BFLOAT", "IBFLOAT":
+		return "BINARY_FLOAT"
+	case "BDOUBLE", "IBDOUBLE":
+		return "BINARY_DOUBLE"
+	case "LONGVARCHAR", "OCICLOBLOCATOR":
+		return "CLOB"
+	case "LONGRAW", "LONGVARRAW", "OCIBLOBLOCATOR":
+		return "BLOB"
+	}
+	return dbType
+}
+
 // TableColumns 读取 Oracle 源表的列元数据。
 // 通过 "SELECT * FROM <table> WHERE 1=0" 获取列类型，避免依赖 DBA 视图权限。
 func TableColumns(db *sql.DB, table string) ([]types.Column, error) {
@@ -148,7 +177,7 @@ func TableColumns(db *sql.DB, table string) ([]types.Column, error) {
 	}
 	cols := make([]types.Column, 0, len(cts))
 	for _, ct := range cts {
-		c := types.Column{Name: ct.Name(), DBType: ct.DatabaseTypeName()}
+		c := types.Column{Name: ct.Name(), DBType: normalizeOracleDBType(ct.DatabaseTypeName())}
 		if length, ok := ct.Length(); ok {
 			c.Length = length
 		}

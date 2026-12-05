@@ -520,3 +520,41 @@ func TestCoerceBinaryColumns_AlreadyBytes(t *testing.T) {
 		t.Errorf("已是 []byte 的值应保持原样, got %#v", got[0][0])
 	}
 }
+
+// go-ora 把 BINARY_FLOAT/BINARY_DOUBLE 与 CLOB/BLOB 上报为内部 TNSType 名，
+// 必须在源端归一，否则目标方言生成 DDL 时会报「未知源类型」（init 阶段失败）。
+func TestNormalizeOracleDBType(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		// 浮点内部名
+		{"IBDouble", "BINARY_DOUBLE"},
+		{"IBFloat", "BINARY_FLOAT"},
+		{"BDouble", "BINARY_DOUBLE"},
+		{"BFloat", "BINARY_FLOAT"},
+		// LOB 内部名：INLINE 模式下 CLOB/BLOB 被驱动改写成这两个
+		{"LongVarChar", "CLOB"},
+		{"LongRaw", "BLOB"},
+		{"LongVarRaw", "BLOB"},
+		// 非 INLINE 模式的 Locator 名
+		{"OCIClobLocator", "CLOB"},
+		{"OCIBlobLocator", "BLOB"},
+		// 大小写与括号形态也应命中
+		{"ibdouble", "BINARY_DOUBLE"},
+		{"IBDOUBLE(53)", "BINARY_DOUBLE"},
+		{"longvarchar", "CLOB"},
+		// 标准名与其它内部名保持原样，避免误伤
+		{"NUMBER", "NUMBER"},
+		{"OCIDATE", "OCIDATE"},
+		{"VARCHAR2", "VARCHAR2"},
+		{"LONG", "LONG"},
+		// 带空格的 LONG RAW 是标准名，不能与内部名 LongRaw 混为一谈
+		{"LONG RAW", "LONG RAW"},
+	}
+	for _, c := range cases {
+		if got := normalizeOracleDBType(c.in); got != c.want {
+			t.Errorf("normalizeOracleDBType(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
