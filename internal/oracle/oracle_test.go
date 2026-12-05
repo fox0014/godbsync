@@ -1,6 +1,7 @@
 package oracle
 
 import (
+	"bytes"
 	"math/big"
 	"reflect"
 	"strings"
@@ -470,5 +471,52 @@ func TestCoerceBoolToInt_NoCopyWithoutBool(t *testing.T) {
 	got := coerceBoolToInt(rows)
 	if len(got) != len(rows) || &got[0][0] != &rows[0][0] {
 		t.Errorf("无 bool 时应原样返回同一份切片，避免无谓分配")
+	}
+}
+
+// 复现 mysql→oracle 的 T_TYPES：C_BIN 被 normalizeMySQL 转成 string，
+// go-ora 绑到 BLOB 列时按 hex 解析报 ORA-01465。按目标列类型转回 []byte 后二进制无损。
+func TestCoerceBinaryColumns(t *testing.T) {
+	raw := "\x00\x01\x02\xff\xfe\x07"
+	rows := [][]interface{}{
+		{int64(1), raw, "raw-str", "text", "vc"},
+		{int64(2), nil, nil, "text2", "vc2"},
+	}
+	// 列 0=ID(NUMBER) 1=C_BIN(BLOB) 2=C_RAW(RAW(16)) 3=C_TXT(CLOB) 4=C_VC(VARCHAR2)
+	got := coerceBinaryColumns(rows, map[int]bool{1: true, 2: true})
+
+	b, ok := got[0][1].([]byte)
+	if !ok || !bytes.Equal(b, []byte(raw)) {
+		t.Errorf("BLOB 列 string 应无损转为 []byte, got %#v", got[0][1])
+	}
+	b2, ok := got[0][2].([]byte)
+	if !ok || !bytes.Equal(b2, []byte("raw-str")) {
+		t.Errorf("RAW 列 string 应无损转为 []byte, got %#v", got[0][2])
+	}
+	if got[0][3] != "text" || got[0][4] != "vc" {
+		t.Errorf("非二进制列不应被改动: %#v", got[0])
+	}
+	if got[1][1] != nil || got[1][2] != nil {
+		t.Errorf("nil 应保持 nil: %#v", got[1])
+	}
+	if rows[0][1] != raw {
+		t.Errorf("入参被就地修改，应复制后转换")
+	}
+}
+
+func TestCoerceBinaryColumns_NoBinaryColumns(t *testing.T) {
+	rows := [][]interface{}{{int64(1), "a"}}
+	got := coerceBinaryColumns(rows, nil)
+	if len(got) != len(rows) || &got[0][0] != &rows[0][0] {
+		t.Errorf("无二进制列时应原样返回同一份切片，避免无谓分配")
+	}
+}
+
+// 已是 []byte 的值不应被重复包装，否则会破坏内容。
+func TestCoerceBinaryColumns_AlreadyBytes(t *testing.T) {
+	want := []byte{0xde, 0xad}
+	got := coerceBinaryColumns([][]interface{}{{want}}, map[int]bool{0: true})
+	if b, ok := got[0][0].([]byte); !ok || !bytes.Equal(b, want) {
+		t.Errorf("已是 []byte 的值应保持原样, got %#v", got[0][0])
 	}
 }

@@ -714,3 +714,48 @@ func TestXorSum_ProducesOutput(t *testing.T) {
 		}
 	}
 }
+
+// 复现 mysql→oracle 的 T_ANCHOR：DECIMAL(18,4) 源端读回 []byte("1234.5000")，
+// 目标 NUMBER 读回 float64(1234.5)。逐列 valuesEqual 判等，校验和此前却不等，
+// 导致「行数一致但抽样内容有 1 行不匹配」的误报。
+func TestRowChecksum_NumericRepresentation(t *testing.T) {
+	key := []interface{}{int64(1)}
+	cases := []struct {
+		name string
+		a, b interface{}
+	}{
+		{"decimal 尾随零 vs float64", []byte("1234.5000"), float64(1234.5)},
+		{"decimal 尾随零 vs string", []byte("1.2300"), "1.23"},
+		{"整数不同形态", int64(42), []byte("42")},
+		{"科学计数法", "1e3", float64(1000)},
+		{"bool 与数值", true, int64(1)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !valuesEqual(tc.a, tc.b) {
+				t.Fatalf("前置条件失败：valuesEqual 应判等 %#v / %#v", tc.a, tc.b)
+			}
+			if got, want := rowChecksum(key, []interface{}{tc.a}), rowChecksum(key, []interface{}{tc.b}); got != want {
+				t.Errorf("valuesEqual 判等的值校验和必须相同: %v != %v", got, want)
+			}
+		})
+	}
+}
+
+// 数值规整不能把不同字符串折叠成同一个键（否则会掩盖真实的数据不一致）。
+func TestRowChecksum_DistinctValuesStayDistinct(t *testing.T) {
+	key := []interface{}{int64(1)}
+	cases := []struct{ name string; a, b interface{} }{
+		{"不同小数", []byte("1.25"), float64(1.26)},
+		{"二进制内容", []byte("\x00\x01\x02"), []byte("\x00\x01\x03")},
+		{"中文文本", "中文甲", "中文乙"},
+		{"空值与非空", nil, "x"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, want := rowChecksum(key, []interface{}{tc.a}), rowChecksum(key, []interface{}{tc.b}); got == want {
+				t.Errorf("不同值的校验和不应相同: %#v / %#v", tc.a, tc.b)
+			}
+		})
+	}
+}

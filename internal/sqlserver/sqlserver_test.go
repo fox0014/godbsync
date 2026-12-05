@@ -430,3 +430,37 @@ func TestGenerateAlter_Float53NoFalsePositive(t *testing.T) {
 		t.Errorf("目标 FLOAT(53) 列读回后应与源 DOUBLE 映射一致: have=%q want=%q（会误生成 ALTER）", have, want)
 	}
 }
+
+// ---- bulkPrep ----
+
+// CI mysql2sqlserver 的 T_TYPES.C_BIN：MySQL 源 LONGBLOB 经 normalizeMySQL 转成 string，
+// 目标 VARBINARY(MAX) 的 BulkCopy 只接受 []byte，必须在 bulkPrep 按列类型转回，
+// 否则报 bulkcopy: invalid type for Binary column: string。
+func TestBulkPrep_BinaryStringToBytes(t *testing.T) {
+	raw := []byte{0x00, 0x01, 0x02, 0x03, 0x0a, 0xff, 0xfe}
+	s := string(raw)
+	for _, dbType := range []string{"VARBINARY", "VARBINARY(MAX)", "BINARY", "IMAGE"} {
+		got := bulkPrep(s, dbType)
+		b, ok := got.([]byte)
+		if !ok {
+			t.Errorf("bulkPrep(string, %q) 应返回 []byte, got %T", dbType, got)
+			continue
+		}
+		if !reflect.DeepEqual(b, raw) {
+			t.Errorf("bulkPrep(string, %q) 字节内容被破坏: got %v want %v", dbType, b, raw)
+		}
+	}
+}
+
+func TestBulkPrep_BinaryPassthrough(t *testing.T) {
+	raw := []byte{0x00, 0xff}
+	if got := bulkPrep(raw, "VARBINARY(MAX)"); !reflect.DeepEqual(got, raw) {
+		t.Errorf("已是 []byte 应原样保留, got %v (%T)", got, got)
+	}
+	if got := bulkPrep(nil, "VARBINARY(MAX)"); got != nil {
+		t.Errorf("nil 应保持 nil, got %v", got)
+	}
+	if got := bulkPrep("plain text", "NVARCHAR(MAX)"); got != "plain text" {
+		t.Errorf("非二进制列不应转换, got %v", got)
+	}
+}

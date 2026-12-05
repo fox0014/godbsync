@@ -841,6 +841,18 @@ func bulkPrep(v interface{}, dbType string) interface{} {
 				return b
 			}
 		}
+	case "BINARY", "VARBINARY", "IMAGE":
+		// go-mssqldb BulkCopy 的 makeParam 对二进制列只接受 []byte，string 会被拒
+		// （bulkcopy: invalid type for Binary column: string ...）。
+		// 而 MySQL 源的 normalizeMySQL 无条件把 []byte 转成 string（为绑 Oracle 避免当
+		// RAW），故需在目标端按列类型转回。string 底层字节即原二进制内容，用 []byte(s)
+		// 直接转换即可，不能走 base64 等有损编码；nil 保持 nil。
+		if v == nil {
+			return nil
+		}
+		if s, ok := v.(string); ok {
+			return []byte(s)
+		}
 	}
 	switch x := v.(type) {
 	case uint:

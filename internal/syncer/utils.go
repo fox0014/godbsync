@@ -91,16 +91,34 @@ func toFloat64(v interface{}) (float64, bool) {
 	return 0, false
 }
 
+// canonicalValueKey 在 valueKey 基础上把「数值形态」的值规范为统一表示，专供 rowChecksum 使用。
+//
+// 背景：valuesEqual 在 valueKey 不等时会回退到 toFloat64 做数值比较（1234.5000 vs 1234.5），
+// 而 rowChecksum 直接拼接 valueKey 的严格字符串。若校验和也用原始 valueKey，就会出现
+// 「逐列比对通过、校验和却不等」的误报——例如 MySQL DECIMAL 读回 []byte("1234.5000")、
+// Oracle NUMBER 读回 float64(1234.5)：数值相同，字符串不同，用户侧看到的只是「1 行不匹配」。
+//
+// 这里按 float64 再格式化，与 valuesEqual 的数值兜底走同一语义，保证凡 valuesEqual 判等的
+// 数值在校验和里也相等。非数值（时间、二进制、中文文本）保持 valueKey 原样，
+// 避免把二进制字节误当数字或把不同字符串折叠成同一个键。
+func canonicalValueKey(v interface{}) string {
+	k := valueKey(v)
+	if f, err := strconv.ParseFloat(k, 64); err == nil {
+		return strconv.FormatFloat(f, 'g', -1, 64)
+	}
+	return k
+}
+
 // rowChecksum 计算单行（主键 + 各列）的 SHA256 指纹。
 func rowChecksum(key, vals []interface{}) [32]byte {
 	h := sha256.New()
 	for _, k := range key {
-		h.Write([]byte(valueKey(k)))
+		h.Write([]byte(canonicalValueKey(k)))
 		h.Write([]byte{0})
 	}
 	h.Write([]byte{1})
 	for _, v := range vals {
-		h.Write([]byte(valueKey(v)))
+		h.Write([]byte(canonicalValueKey(v)))
 		h.Write([]byte{0})
 	}
 	var sum [32]byte

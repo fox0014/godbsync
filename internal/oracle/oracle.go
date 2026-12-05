@@ -720,6 +720,7 @@ func oracleBulkUpsert(ctx context.Context, db *sql.DB, target string, cols []str
 		return 0, nil
 	}
 	rows = coerceBoolToInt(rows)
+	rows = coerceBinaryForOracle(db, target, cols, rows)
 	perRow := len(cols)
 	if perRow == 0 {
 		return 0, fmt.Errorf("批量写入 %s 失败: 列数为空", target)
@@ -773,6 +774,55 @@ func coerceBoolToInt(rows [][]interface{}) [][]interface{} {
 				continue
 			}
 			nr[j] = v
+		}
+		out[i] = nr
+	}
+	return out
+}
+
+// coerceBinaryForOracle 把绑定到二进制目标列（BLOB/RAW/LONG RAW）的 string 值转回 []byte。
+//
+// 背景：MySQL/SQLServer/PostgreSQL 源的 Normalize 会把驱动返回的 []byte 统一转成 string
+// （避免绑到文本列时被 go-ora 当 RAW），但 go-ora 对 BLOB/RAW 列绑定 string 时按 hex
+// 解析，二进制内容含非 hex 字节即报 ORA-01465 invalid hex number；数组绑定回退到
+// UNION ALL 行展开写法后，同一列绑定类型不一致还会报 ORA-01790。
+//
+// 用 oracleTargetColumnTypes 读目标表列类型精确识别二进制列，只转这些列；
+// 读不到列类型时保持原行为，不阻塞同步。cols 已是目标列名（syncer 侧经 TargetColName 映射）。
+func coerceBinaryForOracle(db *sql.DB, target string, cols []string, rows [][]interface{}) [][]interface{} {
+	if db == nil || len(rows) == 0 || len(cols) == 0 {
+		return rows
+	}
+	colTypes, err := oracleTargetColumnTypes(db, target)
+	if err != nil {
+		return rows
+	}
+	binaryIdx := make(map[int]bool)
+	for i, c := range cols {
+		t := strings.ToUpper(strings.TrimSpace(colTypes[strings.ToUpper(c)]))
+		if t == "BLOB" || t == "LONG RAW" || t == "RAW" || strings.HasPrefix(t, "RAW(") {
+			binaryIdx[i] = true
+		}
+	}
+	return coerceBinaryColumns(rows, binaryIdx)
+}
+
+// coerceBinaryColumns 按列索引集合把 string 转成 []byte，供 coerceBinaryForOracle 与单测使用。
+// 已是 []byte 或 nil 的值保持原样；不含二进制列时不复制行切片。
+func coerceBinaryColumns(rows [][]interface{}, binaryIdx map[int]bool) [][]interface{} {
+	if len(binaryIdx) == 0 {
+		return rows
+	}
+	out := make([][]interface{}, len(rows))
+	for i, r := range rows {
+		nr := make([]interface{}, len(r))
+		copy(nr, r)
+		for j := range binaryIdx {
+			if j < len(nr) {
+				if s, ok := nr[j].(string); ok {
+					nr[j] = []byte(s)
+				}
+			}
 		}
 		out[i] = nr
 	}
