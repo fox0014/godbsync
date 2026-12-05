@@ -745,7 +745,10 @@ func TestRowChecksum_NumericRepresentation(t *testing.T) {
 // 数值规整不能把不同字符串折叠成同一个键（否则会掩盖真实的数据不一致）。
 func TestRowChecksum_DistinctValuesStayDistinct(t *testing.T) {
 	key := []interface{}{int64(1)}
-	cases := []struct{ name string; a, b interface{} }{
+	cases := []struct {
+		name string
+		a, b interface{}
+	}{
 		{"不同小数", []byte("1.25"), float64(1.26)},
 		{"二进制内容", []byte("\x00\x01\x02"), []byte("\x00\x01\x03")},
 		{"中文文本", "中文甲", "中文乙"},
