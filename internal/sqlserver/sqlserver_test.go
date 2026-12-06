@@ -431,6 +431,46 @@ func TestGenerateAlter_Float53NoFalsePositive(t *testing.T) {
 	}
 }
 
+// oracle2sqlserver 结构预检（GenerateAlter）的 tinyint 误报回归：
+// Oracle NUMBER(1) → want=TINYINT；目标 SQL Server tinyint 列由 go-mssqldb
+// 上报为 TINYINT 且 Length=0（typeInt1 不返回长度）。若直接走 sqlserverType，
+// 会被当成 MySQL 非布尔 TINYINT 降级成 SMALLINT，误生成 ALTER COLUMN。
+func TestGenerateAlter_TinyintNoFalsePositive(t *testing.T) {
+	want, err := sqlserverType(types.Column{DBType: "NUMBER", Precision: 1, Scale: 0, Name: "C_BOOL"})
+	if err != nil {
+		t.Fatalf("源列映射失败: %v", err)
+	}
+	if want != "TINYINT" {
+		t.Fatalf("源 NUMBER(1) 应映射为 TINYINT, got %q", want)
+	}
+
+	// 模拟 go-mssqldb 从目标 tinyint 列读回的元数据：Length 恒为 0。
+	have, err := sqlserverType(sqlserverTargetColumn(types.Column{DBType: "TINYINT", Length: 0, Name: "C_BOOL"}))
+	if err != nil {
+		t.Fatalf("目标列反解失败: %v", err)
+	}
+	if have != want {
+		t.Errorf("目标 tinyint 列读回后应与源 NUMBER(1) 映射一致: have=%q want=%q（会误生成 ALTER）", have, want)
+	}
+
+	// 归一只作用于目标读回路径，MySQL 源的 TINYINT 语义必须保持不变。
+	if got, err := sqlserverType(types.Column{DBType: "TINYINT", Length: 0}); err != nil || got != "SMALLINT" {
+		t.Errorf("MySQL 非布尔 TINYINT 仍应映射 SMALLINT, got=%q err=%v", got, err)
+	}
+	if got, err := sqlserverType(types.Column{DBType: "TINYINT", Length: 1}); err != nil || got != "BIT" {
+		t.Errorf("MySQL TINYINT(1) 仍应映射 BIT, got=%q err=%v", got, err)
+	}
+
+	// 真实差异不能被吞掉：目标列若不是 tinyint，预检仍应报出不一致。
+	haveOther, err := sqlserverType(sqlserverTargetColumn(types.Column{DBType: "SMALLINT", Name: "C_BOOL"}))
+	if err != nil {
+		t.Fatalf("目标列反解失败: %v", err)
+	}
+	if haveOther == want {
+		t.Errorf("目标 SMALLINT 不应与源 NUMBER(1) 的 TINYINT 判为一致")
+	}
+}
+
 // ---- bulkPrep ----
 
 // CI mysql2sqlserver 的 T_TYPES.C_BIN：MySQL 源 LONGBLOB 经 normalizeMySQL 转成 string，

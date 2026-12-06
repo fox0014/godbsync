@@ -559,6 +559,26 @@ func sqlserverGenerateCreate(db *sql.DB, table string, cols []types.Column, pk [
 	return fmt.Sprintf("CREATE TABLE %s (\n%s\n)", quoteID(table), body), nil
 }
 
+// sqlserverTargetColumn 把 SQL Server 目标列（go-mssqldb 上报）归一成可交给
+// sqlserverType 反向重建的等价形态。结构预检用同一条类型映射函数双向重建源列与
+// 目标列，因此只需在这一层消除驱动元数据与源类型语义之间的歧义。
+//
+// 原生 tinyint 是唯一的歧义点：go-mssqldb 的 typeInt1 不返回 Length
+// （ColumnTypeLength 返回 0,false），若直接喂给 sqlserverType 会落进
+// 「MySQL 非布尔 TINYINT → SMALLINT」分支。而 Oracle NUMBER(1) 经
+// sqlserverNumberType 建出的正是 tinyint，于是 full 的结构预检会误报
+// ALTER COLUMN（oracle2sqlserver 的 T_TYPES.C_BOOL 即此场景）。
+// 改成 NUMBER(1,0) 反向映射，落回同一个 TINYINT 定义。
+func sqlserverTargetColumn(c types.Column) types.Column {
+	if strings.EqualFold(strings.TrimSpace(c.DBType), "TINYINT") {
+		c.DBType = "NUMBER"
+		c.Precision = 1
+		c.Scale = 0
+		c.Length = 0
+	}
+	return c
+}
+
 // GenerateAlter 比对目标表（已存在）现有列与映射后的源列，生成使其一致的 ALTER TABLE 语句。
 // 仅处理「目标缺列（ADD）」与「列类型不一致（ALTER COLUMN）」两类差异；
 // 目标多出而源没有的列不参与（避免误删业务列）。只读目标库、不执行 DDL。
@@ -589,7 +609,7 @@ func (w *Writer) GenerateAlter(db *sql.DB, table string, srcCols []types.Column)
 			stmts = append(stmts, line+";")
 			continue
 		}
-		have, e := sqlserverType(tc)
+		have, e := sqlserverType(sqlserverTargetColumn(tc))
 		if e != nil {
 			have = ""
 		}
@@ -785,9 +805,7 @@ func sqlserverBulkUpsertLegacy(ctx context.Context, db *sql.DB, target string, c
 
 		args := make([]interface{}, 0, len(chunk)*perRow)
 		for _, r := range chunk {
-			for _, v := range r {
-				args = append(args, v)
-			}
+			args = append(args, r...)
 		}
 		if ctx != nil {
 			_, err = tx.ExecContext(ctx, sqlStr, args...)

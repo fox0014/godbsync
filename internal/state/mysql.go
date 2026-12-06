@@ -146,8 +146,8 @@ func (b *mysqlBackend) EnsureWrittenRowsTable() error {
 	}
 	// 迁移：旧表可能缺 source_total 列，补上。
 	var cnt int
-	chk := fmt.Sprintf(`SELECT COUNT(*) FROM information_schema.columns
-		WHERE table_schema = DATABASE() AND table_name = ? AND column_name = 'source_total'`)
+	chk := `SELECT COUNT(*) FROM information_schema.columns
+		WHERE table_schema = DATABASE() AND table_name = ? AND column_name = 'source_total'`
 	if err := b.db.QueryRow(chk, writtenRowsTable).Scan(&cnt); err == nil && cnt == 0 {
 		alt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN source_total BIGINT NOT NULL DEFAULT 0", writtenRowsTable)
 		if _, err := b.db.Exec(alt); err != nil {

@@ -11,7 +11,8 @@ name: db-sync
 #   layer=fast  拉取/启动都快的方向（mysql2mysql / pg2mysql / sqlserver2mysql）
 #               → push 与 pull_request 都跑
 #   layer=full  含 Oracle 的方向（镜像 ~2.5GB、就绪 ~90s）
-#               → 仅 workflow_dispatch 与每周 cron 跑
+#               → 仅 workflow_dispatch 与每周 cron 跑；
+#                 PR 额外跑 oracle2mysql 一个方向作 Oracle 映射冒烟
 #
 # 断言方式：用 `godbsync validate` 的退出码，它内部做「行数比对 + 主键抽样逐列比对
 #          + 另一区间校验和」，比 grep 日志更可靠，也不依赖日志文案。
@@ -87,10 +88,28 @@ jobs:
       - name: go test
         run: go test ./... -count=1
 
+      # 并发窗口与 sync.Map 缓存是同步核心，vet 抓不到数据竞争。
+      # CI 的 Ubuntu runner 默认 CGO_ENABLED=1，可直接使用 -race。
+      - name: go test -race
+        run: go test -race ./... -count=1
+
+      # 固定 v0.7.0：其 go.mod 要求 go 1.25，与 go-version-file 对齐；
+      # v0.8.x 要求 go 1.26，会把 CI 编译环境抬高。
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.7.0 ./...
+
+      # 项目主战场是 Windows，CI 虽跑 Ubuntu，也至少保证交叉编译不断。
+      - name: 交叉编译（Windows）
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -ldflags="-s -w" -o /tmp/godbsync-windows.exe .
+          file /tmp/godbsync-windows.exe
+
   # ---------------------------------------------------------------------------
   # 矩阵过滤：job 级 if 不支持 matrix 上下文，改由 prepare job 输出方向名列表，
   # 作为 sync 矩阵的基础维度；静态 include 按 name 匹配补全其余字段。
-  # PR 只输出 fast 层；手动指定方向时只输出该方向；其余情况输出全部。
+  # PR 输出 fast 层 + oracle2mysql 冒烟；手动指定方向时只输出该方向；其余情况输出全部。
   # ---------------------------------------------------------------------------
   prepare:
     runs-on: ubuntu-latest
@@ -102,7 +121,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           DIRECTION: ${{ github.event.inputs.direction }}
         run: |
-          FAST='"mysql2mysql", "pg2mysql", "sqlserver2mysql"'
+          FAST='"mysql2mysql", "pg2mysql", "sqlserver2mysql", "oracle2mysql"'
           ALL='"mysql2mysql", "pg2mysql", "sqlserver2mysql", "mysql2pg", "mysql2sqlserver", "mysql2oracle", "pg2sqlserver", "pg2oracle", "oracle2mysql", "oracle2pg", "sqlserver2pg", "oracle2sqlserver", "sqlserver2oracle"'
           if [ "$EVENT" = "pull_request" ]; then
             echo "names=[$FAST]" >> "$GITHUB_OUTPUT"
@@ -120,8 +139,9 @@ jobs:
     needs: [unit, prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    # Oracle→SQL Server / SQL Server→Oracle 在 AGENTS.md 中未明确标注为已支持，
-    # 先以「允许失败」的姿态纳入矩阵：失败不红，但结果能在页面上看到。
+    # 仅「尚未声明支持」的方向允许失败；其余方向一律严格。
+    # oracle2sqlserver 已在 AGENTS.md 标为支持，且已补 C_BOOL 的 DDL 断言，
+    # 故不再 experimental。sqlserver2oracle 仍待验证，失败不红但页面可见。
     # `|| false` 是必须的：未声明 experimental 的矩阵项该字段为 null，
     # 直接传给 continue-on-error 会类型不匹配。
     continue-on-error: ${{ matrix.experimental || false }}
@@ -146,8 +166,9 @@ jobs:
           - { name: oracle2mysql,    layer: full, src: oracle,     dst: mysql,      s_img: 'gvenzl/oracle-free:23-slim',             s_port: 1521, d_img: 'mysql:8.0',                              d_port: 3306 }
           - { name: oracle2pg,       layer: full, src: oracle,     dst: postgresql, s_img: 'gvenzl/oracle-free:23-slim',             s_port: 1521, d_img: 'postgres:16-alpine',                     d_port: 5432 }
           - { name: sqlserver2pg,    layer: full, src: sqlserver,  dst: postgresql, s_img: 'mcr.microsoft.com/mssql/server:2022-latest', s_port: 1433, d_img: 'postgres:16-alpine',                    d_port: 5432 }
-          # ---- 实验性：文档未明确声明支持的反向组合 ----
-          - { name: oracle2sqlserver,  layer: full, experimental: true, src: oracle,    dst: sqlserver, s_img: 'gvenzl/oracle-free:23-slim', s_port: 1521, d_img: 'mcr.microsoft.com/mssql/server:2022-latest', d_port: 1433 }
+          # ---- 严格方向：oracle2sqlserver 已支持，失败必须红 ----
+          - { name: oracle2sqlserver,  layer: full, src: oracle,    dst: sqlserver, s_img: 'gvenzl/oracle-free:23-slim', s_port: 1521, d_img: 'mcr.microsoft.com/mssql/server:2022-latest', d_port: 1433 }
+          # ---- 实验性：SQL Server→Oracle 尚未在 AGENTS.md 声明支持，验证通过后再去掉 experimental ----
           - { name: sqlserver2oracle,  layer: full, experimental: true, src: sqlserver, dst: oracle,    s_img: 'mcr.microsoft.com/mssql/server:2022-latest', s_port: 1433, d_img: 'gvenzl/oracle-free:23-slim', d_port: 1521 }
 
     # 四个方言的容器初始化参数差异全部塞进 env：
@@ -357,8 +378,42 @@ jobs:
           check T_EMPTY V 10
           exit "$fail"
 
+      # 回归保护：Oracle NUMBER(1) 经 sqlserverNumberType 建出 tinyint，但 go-mssqldb
+      # 对原生 tinyint 的 ColumnTypeLength 返回 (0,false)，结构预检曾把它反解成
+      # SMALLINT 并生成假 ALTER（T_TYPES.C_BOOL）。直接查 information_schema 锁死
+      # 真实列类型，不只依赖预检是否报错。
+      - name: 断言 oracle2sqlserver 的 C_BOOL 建成 tinyint
+        if: matrix.name == 'oracle2sqlserver'
+        env:
+          DST_CID: ${{ job.services.dst.id }}
+        run: |
+          set -euo pipefail
+          rows=$(docker exec "$DST_CID" /opt/mssql-tools18/bin/sqlcmd \
+            -S 127.0.0.1 -U "$DST_USER" -P "$DB_PASS" -C -b -h -1 -W -d "$DST_DB" \
+            -Q "SELECT TABLE_NAME + '|' + COLUMN_NAME + '|' + DATA_TYPE \
+                 FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE TABLE_SCHEMA = 'dbo' \
+                   AND TABLE_NAME = 'T_TYPES' AND COLUMN_NAME = 'C_BOOL'")
+          printf '%s\n' "$rows"
+          got=$(printf '%s\n' "$rows" | awk -F'|' 'NF >= 3 {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $3); print $3; exit}')
+          if [ "$got" != "tinyint" ]; then
+            echo "::error::[oracle2sqlserver] T_TYPES.C_BOOL 实际=[$got] 期望=[tinyint]"
+            exit 1
+          fi
+          echo "[oracle2sqlserver] T_TYPES.C_BOOL OK: $got"
+
       - name: full（全量同步 + 内置自动校验）
         run: ./godbsync full -config ci-full.yaml
+
+      # 结构预检若发现差异会写 godbsync_alter.sql 并终止同步；full 成功即应无此文件。
+      - name: 断言未生成结构变更SQL
+        run: |
+          set -euo pipefail
+          if [ -f godbsync_alter.sql ]; then
+            echo "::error::结构预检生成了变更SQL，说明目标结构与源不一致"
+            cat godbsync_alter.sql
+            exit 1
+          fi
 
       - name: validate（行数 + 主键抽样逐列比对）
         run: ./godbsync validate -config ci-full.yaml
@@ -407,9 +462,123 @@ jobs:
       - name: validate（增量后仍一致）
         run: ./godbsync validate -config ci-full.yaml
 
-      - name: 查看同步状态
+      # 断点续传回归：只在 mysql2mysql 跑。2 万行 + batch_size=10 让 full 不可能在
+      # 中断前跑完；杀进程后先断言断点已落盘且目标只写了一半，再重跑校验一致性。
+      - name: full 中断后续传（mysql2mysql）
+        if: matrix.name == 'mysql2mysql'
+        env:
+          SRC_CID: ${{ job.services.src.id }}
+          DST_CID: ${{ job.services.dst.id }}
+        run: |
+          set -euo pipefail
+          run_sql() {
+            DB_DIALECT=mysql DB_CID="$1" DB_USER=root DB_PASS="$DB_PASS" \
+            DB_NAME="$2" testdata/ci/dbctl.sh exec "$3"
+          }
+          run_sql "$SRC_CID" srcdb \
+            "CREATE TABLE T_RESUME (ID INT NOT NULL PRIMARY KEY, V VARCHAR(32)) ENGINE=InnoDB; \
+             SET SESSION cte_max_recursion_depth = 25000; \
+             INSERT INTO T_RESUME (ID, V) \
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 20000) \
+             SELECT n, CONCAT('v', LPAD(n, 6, '0')) FROM seq"
+          cat > ci-resume.yaml <<EOF
+          source:
+            dialect: mysql
+            host: 127.0.0.1
+            port: 21000
+            username: "root"
+            password: "${DB_PASS}"
+            database: "srcdb"
+            charset: utf8mb4
+            timezone: UTC
+          target:
+            dialect: mysql
+            host: 127.0.0.1
+            port: 22000
+            username: "root"
+            password: "${DB_PASS}"
+            database: "dstdb"
+          state:
+            backend: sqlite
+            path: ci-resume.db
+          workers: 2
+          batch_size: 10
+          watermark_checkpoint_interval: 1
+          auto_validate: false
+          tables:
+            - { name: T_RESUME, mode: full, truncate: true }
+          EOF
+          ./godbsync init -config ci-resume.yaml
+          ./godbsync full -config ci-resume.yaml > resume-first.log 2>&1 &
+          pid=$!
+          sleep 2
+          kill -9 "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+
+          checkpoints=$(./godbsync checkpoint -config ci-resume.yaml)
+          printf '%s\n' "$checkpoints"
+          if ! printf '%s\n' "$checkpoints" | grep -q 'T_RESUME'; then
+            echo "::error::中断后未发现 T_RESUME 断点，续传用例无效"
+            tail -40 resume-first.log || true
+            exit 1
+          fi
+          partial=$(docker exec "$DST_CID" mysql -uroot -p"$DB_PASS" -N -B dstdb \
+            -e "SELECT COUNT(*) FROM T_RESUME" 2>/dev/null)
+          echo "中断时目标行数: $partial / 20000"
+          if [ "$partial" -le 0 ] || [ "$partial" -ge 20000 ]; then
+            echo "::error::断点用例无效：中断时目标行数=$partial（需在 0 与 20000 之间）"
+            tail -40 resume-first.log || true
+            exit 1
+          fi
+
+          ./godbsync full -config ci-resume.yaml
+          ./godbsync validate -config ci-resume.yaml
+
+      - name: 查看同步状态（CLI）
         if: always()
-        run: ./godbsync monitor -cli -config ci-full.yaml --verify || true
+        run: ./godbsync monitor -cli -config ci-full.yaml --verify
+
+      - name: monitor Web /api/status 冒烟
+        if: always()
+        run: |
+          set -euo pipefail
+          ./godbsync monitor -config ci-full.yaml -addr 127.0.0.1:18080 -refresh 1s \
+            > monitor-web.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          ok=0
+          for i in $(seq 1 20); do
+            if body=$(curl -fsS http://127.0.0.1:18080/api/status 2>/dev/null); then
+              ok=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::monitor /api/status 10 秒内未就绪"
+            cat monitor-web.log
+            exit 1
+          fi
+          printf '%s\n' "$body" | python3 -c \
+            'import json,sys; d=json.load(sys.stdin); assert isinstance(d.get("tables"), list), d; print("monitor tables:", len(d["tables"]))'
+
+      # 失败现场只留在 runner 上无法复盘：配置、预检生成的变更SQL、进度库都要带走。
+      - name: 上传失败现场
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-sync-${{ matrix.name }}-failure
+          path: |
+            ci-full.yaml
+            ci-incr.yaml
+            ci-resume.yaml
+            godbsync_alter.sql
+            ci-state.db
+            ci-resume.db
+            resume-first.log
+            monitor-web.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: 汇总
         if: always()
@@ -594,6 +763,17 @@ jobs:
         run: |
           docker exec "$DST_CID" mysql -uroot -p"$DB_PASS" dstdb \
             -e "SHOW CREATE TABLE T_MODERN\G" || true
+
+      - name: 上传失败现场
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ddl-downgrade-${{ matrix.tag }}-failure
+          path: |
+            ci-downgrade.yaml
+            ci-downgrade.db
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: 汇总
         if: always()

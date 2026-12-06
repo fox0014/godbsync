@@ -504,9 +504,7 @@ func pgBulkUpsert(ctx context.Context, db *sql.DB, target string, cols []string,
 
 		args := make([]interface{}, 0, len(chunk)*perRow)
 		for _, r := range chunk {
-			for _, v := range r {
-				args = append(args, v)
-			}
+			args = append(args, r...)
 		}
 		if ctx != nil {
 			_, err = tx.ExecContext(ctx, sqlStr, args...)

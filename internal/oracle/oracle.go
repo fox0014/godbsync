@@ -1024,9 +1024,7 @@ func oracleBulkUpsertImpl(ctx context.Context, db *sql.DB, target string, cols [
 			}
 			args = make([]interface{}, 0, len(chunk)*perRow)
 			for _, r := range chunk {
-				for _, v := range r {
-					args = append(args, v)
-				}
+				args = append(args, r...)
 			}
 		}
 

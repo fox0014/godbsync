@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -231,7 +232,7 @@ func (s *Syncer) transferFull(t config.TableConfig, target string, cols []types.
 		if len(batch) == 0 {
 			return nil
 		}
-		if _, e := s.writer.BulkUpsert(nil, s.targetDB, target, colNames, batch, true); e != nil {
+		if _, e := s.writer.BulkUpsert(context.TODO(), s.targetDB, target, colNames, batch, true); e != nil {
 			if t.IgnoreErrors {
 				s.log.Warnf("批量写入 %s 失败（忽略并继续）: %v", target, e)
 				cpOK = false

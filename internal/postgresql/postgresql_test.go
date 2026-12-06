@@ -1,6 +1,7 @@
 package postgresql
 
 import (
+	"context"
 	"math/big"
 	"testing"
 
@@ -145,7 +146,7 @@ func TestWriterPlaceholderAndQuote(t *testing.T) {
 func TestWriterBulkUpsertRequiresRows(t *testing.T) {
 	w := &Writer{}
 	// 空批次应直接返回 0，不连库。
-	n, err := w.BulkUpsert(nil, nil, "t", []string{"a"}, nil, false)
+	n, err := w.BulkUpsert(context.TODO(), nil, "t", []string{"a"}, nil, false)
 	if err != nil {
 		t.Fatalf("空批次应无错，got %v", err)
 	}

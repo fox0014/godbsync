@@ -94,7 +94,7 @@ func RowCount(db *sql.DB, table string) (int64, error) {
 // BulkUpsert 将一批行批量写入目标表（无超时控制，仅用于串行全量路径）。
 // upsert=false 时使用普通 INSERT，适用于全量首跑。
 func BulkUpsert(db *sql.DB, target string, cols []string, rows [][]interface{}, upsert bool) (int64, error) {
-	return bulkUpsertTx(nil, db, target, cols, rows, upsert)
+	return bulkUpsertTx(context.TODO(), db, target, cols, rows, upsert)
 }
 
 // BulkUpsertContext 带 context 超时的批量写入。
@@ -170,9 +170,7 @@ func bulkUpsertTx(ctx context.Context, db *sql.DB, target string, cols []string,
 
 		args := make([]interface{}, 0, len(chunk)*perRow)
 		for _, r := range chunk {
-			for _, v := range r {
-				args = append(args, v)
-			}
+			args = append(args, r...)
 		}
 		if ctx != nil {
 			_, err = tx.ExecContext(ctx, sqlStr, args...)

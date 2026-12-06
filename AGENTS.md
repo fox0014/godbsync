@@ -8,6 +8,9 @@
 ```bash
 go build -ldflags="-s -w" -o godbsync.exe .
 go test ./... / go vet ./... / gofmt -l .
+go test -race ./...                                  # CI Ubuntu（CGO_ENABLED=1）
+go run honnef.co/go/tools/cmd/staticcheck@v0.7.0 ./... # 固定版本，匹配 go.mod 的 go 1.25
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o godbsync.exe .
 ```
 子命令：`init` / `full` / `incr` / `daemon` / `validate` / `monitor` / `checkpoint` / `version`。
 
@@ -140,7 +143,7 @@ go test ./... / go vet ./... / gofmt -l .
 - 新数据库类型 → 新建包实现 `dialect.Reader` + `dialect.Writer`，在 `init()` 注册，
   并在 `cmd/root.go` 增加 blank import；`syncer` 一行都不用改。
 - 新类型映射 → 改对应方言包的 `oracleType` / `mysqlType` / `sqlserverType`。
-  （`sqlserverType` 把非布尔 `TINYINT` 映射 `SMALLINT` 防 MySQL `TINYINT UNSIGNED` 溢出；`UNIQUEIDENTIFIER` 保留原类型。）
+  （`sqlserverType` 把非布尔 `TINYINT` 映射 `SMALLINT` 防 MySQL `TINYINT UNSIGNED` 溢出；`UNIQUEIDENTIFIER` 保留原类型。结构预检「目标列读回」若与源映射不对称，归一放在该方言 `GenerateAlter` 的目标列反解处，例如 SQL Server `sqlserverTargetColumn` 把原生 `tinyint` 当 `NUMBER(1,0)` 反解，避免 Oracle `NUMBER(1)` → `tinyint` 被误报差异。）
 - 新 DDL 规则 → 改对应方言包的 `GenerateCreate`。
 - 新同步模式 → `syncer` 加方法 + `cmd/root.go` 加 `case`，勿绕过 `Syncer` 直接拼 SQL。
 - 新配置项 → `config` 加字段 + `Validate()` 校验，并同步 `examples/`。
