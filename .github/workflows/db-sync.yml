@@ -462,8 +462,10 @@ jobs:
       - name: validate（增量后仍一致）
         run: ./godbsync validate -config ci-full.yaml
 
-      # 断点续传回归：只在 mysql2mysql 跑。轮询目标行数到半程即杀进程，
+      # 断点续传回归：只在 mysql2mysql 跑。读本地进度日志触发中断（不用 docker exec
+      # 查行数——一次 exec 往返可能数百毫秒，等结果回来同步已跑完），
       # 先断言断点已落盘且目标只写了一半，再重跑校验一致性。
+      # 20 万行是兜底：即使日志轮询失效，循环上限 10s 也远跑不完，partial 仍落在区间内。
       - name: full 中断后续传（mysql2mysql）
         if: matrix.name == 'mysql2mysql'
         env:
@@ -477,9 +479,9 @@ jobs:
           }
           run_sql "$SRC_CID" srcdb \
             "CREATE TABLE T_RESUME (ID INT NOT NULL PRIMARY KEY, V VARCHAR(32)) ENGINE=InnoDB; \
-             SET SESSION cte_max_recursion_depth = 25000; \
+             SET SESSION cte_max_recursion_depth = 250000; \
              INSERT INTO T_RESUME (ID, V) \
-             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 20000) \
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 200000) \
              SELECT n, CONCAT('v', LPAD(n, 6, '0')) FROM seq"
           cat > ci-resume.yaml <<EOF
           source:
@@ -511,19 +513,17 @@ jobs:
           ./godbsync init -config ci-resume.yaml
           ./godbsync full -config ci-resume.yaml > resume-first.log 2>&1 &
           pid=$!
-          # 固定 sleep 会随 runner 速度漂移：同步若已跑完再 kill，partial 会是 20000，
-          # 断点用例直接失效。改为轮询目标行数，到半程立即 kill，保证落在 (0, 20000)。
-          partial=0
-          for i in $(seq 1 200); do
+          # 不用 docker exec 查目标行数做中断触发：一次 exec 往返（docker CLI + 容器内
+          # mysql 启动 + 连接 + COUNT）常需数百毫秒，等结果回来同步很可能已跑完。
+          # 改读本地进度日志（godbsync 每 2000 行打一行），命中即杀，开销可忽略。
+          for i in $(seq 1 400); do
             if ! kill -0 "$pid" 2>/dev/null; then
               break
             fi
-            partial=$(docker exec "$DST_CID" mysql -uroot -p"$DB_PASS" -N -B dstdb \
-              -e "SELECT COUNT(*) FROM T_RESUME" 2>/dev/null || echo 0)
-            if [ "$partial" -ge 5000 ]; then
+            if grep -qE '已写入 [0-9]{4,}/200000' resume-first.log 2>/dev/null; then
               break
             fi
-            sleep 0.05
+            sleep 0.025
           done
           kill -9 "$pid" 2>/dev/null || true
           wait "$pid" 2>/dev/null || true
@@ -537,9 +537,9 @@ jobs:
           fi
           partial=$(docker exec "$DST_CID" mysql -uroot -p"$DB_PASS" -N -B dstdb \
             -e "SELECT COUNT(*) FROM T_RESUME" 2>/dev/null)
-          echo "中断时目标行数: $partial / 20000"
-          if [ "$partial" -le 0 ] || [ "$partial" -ge 20000 ]; then
-            echo "::error::断点用例无效：中断时目标行数=$partial（需在 0 与 20000 之间）"
+          echo "中断时目标行数: $partial / 200000"
+          if [ "$partial" -le 0 ] || [ "$partial" -ge 200000 ]; then
+            echo "::error::断点用例无效：中断时目标行数=$partial（需在 0 与 200000 之间）"
             tail -40 resume-first.log || true
             exit 1
           fi
