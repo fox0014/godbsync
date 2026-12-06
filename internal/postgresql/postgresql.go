@@ -641,9 +641,12 @@ func pgType(c types.Column) (string, error) {
 		base = t[:i]
 	}
 	switch base {
-	case "VARCHAR", "NVARCHAR", "VARCHAR2", "NVARCHAR2", "BPCHAR":
+	case "VARCHAR", "NVARCHAR", "VARCHAR2", "NVARCHAR2":
 		return pgVarcharType(c.Length, false), nil
-	case "CHAR", "NCHAR":
+	case "CHAR", "NCHAR", "BPCHAR":
+		// PG 的 bpchar 就是定长 character(n)，不能落进 VARCHAR 分支：
+		// 目标列 CHAR(64) 会被反解成 VARCHAR(64)，与源侧的 CHAR(64) 对不上，
+		// 结构预检会生成本不该执行的 ALTER COLUMN TYPE。
 		return pgCharType(c.Length), nil
 	case "TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT",
 		"CLOB", "NCLOB", "LONG", "NTEXT", "CITEXT", "NAME":

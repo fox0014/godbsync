@@ -162,6 +162,83 @@ func normalizeOracleDBType(dbType string) string {
 	return dbType
 }
 
+// enrichOracleCharTypesFromDict 用数据字典校正源表字符列的类型与长度。
+//
+// go-ora 在 define 阶段把 Oracle VARCHAR2 也上报为 TNSType CHAR（并给出 MaxCharLen），
+// ColumnTypeDatabaseTypeName() 因而返回 "CHAR"。若原样透传，目标方言会把
+// VARCHAR2(64) 误建成定长 CHAR(64)（尾空格填充），且 PG 结构预检时目标读回的
+// bpchar 又会被反解成 VARCHAR(64)，与源侧的 CHAR(64) 对不上，触发假差异。
+//
+// all_tab_columns.DATA_TYPE 才是列的真实 SQL 类型，CHAR_LENGTH 是字符数
+// （DATA_LENGTH 在 AL32UTF8 下是字节数）。查询失败或无权限时保持驱动原值，
+// 行为与修复前一致，避免影响临时表等数据字典不可见的场景。
+func enrichOracleCharTypesFromDict(db *sql.DB, tableRef string, cols []types.Column) {
+	schema, table := splitOracleTableRef(tableRef)
+	if table == "" {
+		return
+	}
+	up := strings.ToUpper(table)
+	const qCurrent = `SELECT column_name, data_type, NVL(char_length, 0)
+	                  FROM all_tab_columns
+	                  WHERE table_name = :1
+	                    AND owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')`
+	const qByOwner = `SELECT column_name, data_type, NVL(char_length, 0)
+	                  FROM all_tab_columns
+	                  WHERE table_name = :1 AND owner = :2`
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if schema == "" {
+		rows, err = db.Query(qCurrent, up)
+	} else {
+		rows, err = db.Query(qByOwner, up, strings.ToUpper(schema))
+	}
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, dataType string
+		var charLen int64
+		if err := rows.Scan(&name, &dataType, &charLen); err != nil {
+			return
+		}
+		dbType, length, ok := oracleDictCharType(dataType, charLen)
+		if !ok {
+			continue
+		}
+		for i := range cols {
+			if strings.EqualFold(cols[i].Name, name) {
+				cols[i].DBType = dbType
+				if length > 0 {
+					cols[i].Length = length
+				}
+			}
+		}
+	}
+}
+
+// splitOracleTableRef 拆分 SCHEMA.TABLE / "SCHEMA"."TABLE" / TABLE 三种引用形态。
+func splitOracleTableRef(ref string) (schema, table string) {
+	ref = strings.TrimSpace(ref)
+	if i := strings.LastIndex(ref, "."); i >= 0 {
+		return strings.Trim(ref[:i], `"`), strings.Trim(ref[i+1:], `"`)
+	}
+	return "", strings.Trim(ref, `"`)
+}
+
+// oracleDictCharType 把 ALL_TAB_COLUMNS 的字符类型归一成驱动可用的 DBType。
+// 非字符列返回 ok=false，保持驱动上报的类型不动（浮动/LOB 已由 normalizeOracleDBType 处理）。
+func oracleDictCharType(dataType string, charLen int64) (dbType string, length int64, ok bool) {
+	t := strings.ToUpper(strings.TrimSpace(dataType))
+	switch t {
+	case "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR":
+		return t, charLen, true
+	}
+	return "", 0, false
+}
+
 // TableColumns 读取 Oracle 源表的列元数据。
 // 通过 "SELECT * FROM <table> WHERE 1=0" 获取列类型，避免依赖 DBA 视图权限。
 func TableColumns(db *sql.DB, table string) ([]types.Column, error) {
@@ -193,6 +270,7 @@ func TableColumns(db *sql.DB, table string) ([]types.Column, error) {
 	if len(cols) == 0 {
 		return nil, fmt.Errorf("表 %s 未返回任何列，请确认表名是否正确", table)
 	}
+	enrichOracleCharTypesFromDict(db, table, cols)
 	return cols, nil
 }
 

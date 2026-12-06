@@ -201,6 +201,10 @@ func TestPgType(t *testing.T) {
 		{types.Column{DBType: "UUID"}, "UUID"},
 		{types.Column{DBType: "JSONB"}, "JSONB"},
 		{types.Column{DBType: "BYTEA"}, "BYTEA"},
+		// PG 的 bpchar 是定长字符列：目标列读回后必须仍映射为 CHAR(n)，
+		// 否则结构预检会把 CHAR(n) 与源侧 CHAR(n) 判成不一致。
+		{types.Column{DBType: "BPCHAR", Length: 64}, "CHAR(64)"},
+		{types.Column{DBType: "CHAR", Length: 32}, "CHAR(32)"},
 	}
 	for _, c := range cases {
 		got, err := pgType(c.col)

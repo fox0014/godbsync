@@ -558,3 +558,51 @@ func TestNormalizeOracleDBType(t *testing.T) {
 		}
 	}
 }
+
+// go-ora 把 VARCHAR2 也上报为 TNSType CHAR，必须用数据字典的 DATA_TYPE 纠正，
+// 否则 oracle2pg 的 init 会把 VARCHAR2(n) 建成定长 CHAR(n)，
+// 且 full 的结构预检会把源侧 CHAR(n) 与目标读回的 bpchar→VARCHAR(n) 判成不一致。
+func TestOracleDictCharType(t *testing.T) {
+	cases := []struct {
+		dataType string
+		charLen  int64
+		wantType string
+		wantLen  int64
+		wantOK   bool
+	}{
+		{"VARCHAR2", 64, "VARCHAR2", 64, true},
+		{"NVARCHAR2", 32, "NVARCHAR2", 32, true},
+		{"CHAR", 10, "CHAR", 10, true},
+		{"NCHAR", 5, "NCHAR", 5, true},
+		{"varchar2", 255, "VARCHAR2", 255, true},
+		{"NUMBER", 0, "", 0, false},
+		{"TIMESTAMP(6)", 0, "", 0, false},
+		{"CLOB", 0, "", 0, false},
+	}
+	for _, c := range cases {
+		dbType, length, ok := oracleDictCharType(c.dataType, c.charLen)
+		if ok != c.wantOK || dbType != c.wantType || length != c.wantLen {
+			t.Errorf("oracleDictCharType(%q, %d) = (%q, %d, %v), want (%q, %d, %v)",
+				c.dataType, c.charLen, dbType, length, ok, c.wantType, c.wantLen, c.wantOK)
+		}
+	}
+}
+
+func TestSplitOracleTableRef(t *testing.T) {
+	cases := []struct {
+		ref        string
+		wantSchema string
+		wantTable  string
+	}{
+		{"T_ANCHOR", "", "T_ANCHOR"},
+		{"GODBSYNC.T_ANCHOR", "GODBSYNC", "T_ANCHOR"},
+		{`"GODBSYNC"."T_ANCHOR"`, "GODBSYNC", "T_ANCHOR"},
+	}
+	for _, c := range cases {
+		schema, table := splitOracleTableRef(c.ref)
+		if schema != c.wantSchema || table != c.wantTable {
+			t.Errorf("splitOracleTableRef(%q) = (%q, %q), want (%q, %q)",
+				c.ref, schema, table, c.wantSchema, c.wantTable)
+		}
+	}
+}
