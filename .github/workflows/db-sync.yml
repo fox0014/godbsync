@@ -320,6 +320,43 @@ jobs:
       - name: init（按源表结构建目标表）
         run: ./godbsync init -config ci-full.yaml
 
+      # 回归保护：go-ora 曾把 Oracle VARCHAR2(n) 上报成 TNSType CHAR，init 会把目标建成
+      # 定长 character(n)，随后 full 的结构预检生成假 ALTER 并终止同步（cc11d7e）。
+      # 直接断言 information_schema 的真实列类型，不只依赖预检日志。
+      - name: 断言 oracle2pg 字符列未建成定长 CHAR
+        if: matrix.name == 'oracle2pg'
+        env:
+          DST_CID: ${{ job.services.dst.id }}
+        run: |
+          set -euo pipefail
+          rows=$(docker exec -e PGCLIENTENCODING=UTF8 "$DST_CID" psql -U postgres -d dstdb -tAc \
+            "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COALESCE(CHARACTER_MAXIMUM_LENGTH,0) \
+             FROM INFORMATION_SCHEMA.COLUMNS \
+             WHERE TABLE_SCHEMA='public' \
+               AND TABLE_NAME IN ('T_ANCHOR','T_TYPES','T_RESERVED','T_NOPK','T_EMPTY') \
+               AND COLUMN_NAME IN ('NAME','C_VC','GROUP','DESC','KEY','K2','V') \
+             ORDER BY TABLE_NAME, COLUMN_NAME")
+          printf '%s\n' "$rows"
+          fail=0
+          check() { # 表名 列名 期望字符长度
+            got=$(printf '%s\n' "$rows" | awk -F'|' -v t="$1" -v c="$2" '$1==t && $2==c {print $3 "|" $4; exit}')
+            want="character varying|$3"
+            if [ "$got" != "$want" ]; then
+              echo "::error::[oracle2pg] $1.$2 实际=[$got] 期望=[$want]"
+              fail=1
+            else
+              echo "[oracle2pg] $1.$2 OK: $got"
+            fi
+          }
+          check T_ANCHOR NAME 64
+          check T_TYPES C_VC 255
+          check T_RESERVED GROUP 32
+          check T_RESERVED DESC 64
+          check T_RESERVED KEY 32
+          check T_NOPK K2 32
+          check T_EMPTY V 10
+          exit "$fail"
+
       - name: full（全量同步 + 内置自动校验）
         run: ./godbsync full -config ci-full.yaml
 

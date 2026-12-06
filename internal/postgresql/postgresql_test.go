@@ -346,6 +346,62 @@ func TestPgColumnRefCandidates(t *testing.T) {
 	}
 }
 
+// TestPgTypeSourceTargetPair 锁死结构预检的「源 → 目标读回」配对一致性。
+// GenerateAlter 用 pgType 同时算 want（源列）与 have（目标列读回），
+// 两者必须相等，否则会生成本不该执行的 ALTER COLUMN TYPE。
+// oracle2pg 的 VARCHAR2→CHAR 误报即因这条配对不成立（见 cc11d7e）。
+func TestPgTypeSourceTargetPair(t *testing.T) {
+	cases := []struct {
+		name   string
+		src    types.Column
+		target types.Column
+		want   string
+	}{
+		{
+			name:   "VARCHAR2 源 ↔ 目标 character varying",
+			src:    types.Column{DBType: "VARCHAR2", Length: 64},
+			target: types.Column{DBType: "VARCHAR", Length: 64},
+			want:   "VARCHAR(64)",
+		},
+		{
+			name:   "NVARCHAR2 源 ↔ 目标 character varying",
+			src:    types.Column{DBType: "NVARCHAR2", Length: 255},
+			target: types.Column{DBType: "VARCHAR", Length: 255},
+			want:   "VARCHAR(255)",
+		},
+		{
+			name:   "CHAR 源 ↔ 目标 bpchar",
+			src:    types.Column{DBType: "CHAR", Length: 32},
+			target: types.Column{DBType: "BPCHAR", Length: 32},
+			want:   "CHAR(32)",
+		},
+		{
+			name:   "NCHAR 源 ↔ 目标 bpchar",
+			src:    types.Column{DBType: "NCHAR", Length: 10},
+			target: types.Column{DBType: "BPCHAR", Length: 10},
+			want:   "CHAR(10)",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			want, err := pgType(c.src)
+			if err != nil {
+				t.Fatalf("源列 pgType 失败: %v", err)
+			}
+			have, err := pgType(c.target)
+			if err != nil {
+				t.Fatalf("目标读回列 pgType 失败: %v", err)
+			}
+			if want != have {
+				t.Errorf("配对不一致：want=%q, have=%q（GenerateAlter 会误报差异）", want, have)
+			}
+			if want != c.want {
+				t.Errorf("映射结果 = %q, want %q", want, c.want)
+			}
+		})
+	}
+}
+
 // quotePg 对 schema.table 逐段引用，任一引用形式都必须是合法 SQL 标识符。
 func TestQuotePgSegments(t *testing.T) {
 	cases := map[string]string{

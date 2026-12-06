@@ -2,6 +2,11 @@ package oracle
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
 	"math/big"
 	"reflect"
 	"strings"
@@ -604,5 +609,134 @@ func TestSplitOracleTableRef(t *testing.T) {
 			t.Errorf("splitOracleTableRef(%q) = (%q, %q), want (%q, %q)",
 				c.ref, schema, table, c.wantSchema, c.wantTable)
 		}
+	}
+}
+
+// oracleDictTestDriver 是单测专用的 database/sql 驱动，避免为测 DB 路径新增 sqlmock 依赖。
+// DSN 决定场景：ok / nocase 返回数据字典结果，dict-error 让字典查询失败（验证回退）。
+type oracleDictTestDriver struct{}
+
+func init() {
+	sql.Register("godbsync-oracle-dict-test", &oracleDictTestDriver{})
+}
+
+func (d *oracleDictTestDriver) Open(dsn string) (driver.Conn, error) {
+	return &oracleDictTestConn{scenario: dsn}, nil
+}
+
+type oracleDictTestConn struct{ scenario string }
+
+func (c *oracleDictTestConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not supported")
+}
+func (c *oracleDictTestConn) Close() error { return nil }
+func (c *oracleDictTestConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("not supported")
+}
+
+func (c *oracleDictTestConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "all_tab_columns") {
+		if c.scenario == "dict-error" {
+			return nil, errors.New("ORA-00942: table or view does not exist")
+		}
+		return &oracleDictTestRows{
+			cols:    []string{"COLUMN_NAME", "DATA_TYPE", "CHAR_LENGTH"},
+			dbTypes: []string{"VARCHAR2", "VARCHAR2", "NUMBER"},
+			lengths: []int64{32, 32, 22},
+			data:    oracleDictTestData(c.scenario),
+		}, nil
+	}
+	// TableColumns 的 "SELECT * FROM <table> WHERE 1=0"：
+	// 模拟 go-ora 把 VARCHAR2 也上报成 CHAR（长度取 MaxCharLen）。
+	return &oracleDictTestRows{
+		cols:    []string{"NAME", "K2"},
+		dbTypes: []string{"CHAR", "CHAR"},
+		lengths: []int64{256, 64},
+		data:    nil, // WHERE 1=0 不返回行
+	}, nil
+}
+
+func oracleDictTestData(scenario string) [][]driver.Value {
+	if scenario == "nocase" {
+		return [][]driver.Value{{"name", "varchar2", int64(10)}, {"K2", "CHAR", int64(32)}}
+	}
+	return [][]driver.Value{{"NAME", "VARCHAR2", int64(64)}, {"K2", "CHAR", int64(32)}}
+}
+
+type oracleDictTestRows struct {
+	cols    []string
+	dbTypes []string
+	lengths []int64
+	data    [][]driver.Value
+	pos     int
+}
+
+func (r *oracleDictTestRows) Columns() []string { return r.cols }
+func (r *oracleDictTestRows) Close() error      { return nil }
+func (r *oracleDictTestRows) Next(dest []driver.Value) error {
+	if r.pos >= len(r.data) {
+		return io.EOF
+	}
+	copy(dest, r.data[r.pos])
+	r.pos++
+	return nil
+}
+func (r *oracleDictTestRows) ColumnTypeDatabaseTypeName(i int) string { return r.dbTypes[i] }
+func (r *oracleDictTestRows) ColumnTypeLength(i int) (int64, bool)    { return r.lengths[i], true }
+
+// TestTableColumnsEnrichedFromDict 覆盖「驱动上报 → 数据字典校正」的完整路径：
+// 成功时 NAME 从 CHAR(256) 纠正为 VARCHAR2(64)；列名/类型大小写不敏感；
+// 字典不可见时保留驱动原值；schema 限定表名也能取到字典结果。
+func TestTableColumnsEnrichedFromDict(t *testing.T) {
+	cases := []struct {
+		name, dsn, table string
+		wantType         map[string]string
+		wantLen          map[string]int64
+	}{
+		{
+			name:     "校正 VARCHAR2 并保留真 CHAR",
+			dsn:      "ok",
+			table:    "T_ANCHOR",
+			wantType: map[string]string{"NAME": "VARCHAR2", "K2": "CHAR"},
+			wantLen:  map[string]int64{"NAME": 64, "K2": 32},
+		},
+		{
+			name:     "字典返回小写列名与类型",
+			dsn:      "nocase",
+			table:    "GODBSYNC.T_ANCHOR",
+			wantType: map[string]string{"NAME": "VARCHAR2", "K2": "CHAR"},
+			wantLen:  map[string]int64{"NAME": 10, "K2": 32},
+		},
+		{
+			name:     "字典查询失败回退驱动值",
+			dsn:      "dict-error",
+			table:    "T_ANCHOR",
+			wantType: map[string]string{"NAME": "CHAR", "K2": "CHAR"},
+			wantLen:  map[string]int64{"NAME": 256, "K2": 64},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			db, err := sql.Open("godbsync-oracle-dict-test", c.dsn)
+			if err != nil {
+				t.Fatalf("sql.Open 失败: %v", err)
+			}
+			defer db.Close()
+			cols, err := TableColumns(db, c.table)
+			if err != nil {
+				t.Fatalf("TableColumns 失败: %v", err)
+			}
+			if len(cols) != 2 {
+				t.Fatalf("列数 = %d, want 2", len(cols))
+			}
+			for _, col := range cols {
+				if got := col.DBType; got != c.wantType[col.Name] {
+					t.Errorf("列 %s DBType = %q, want %q", col.Name, got, c.wantType[col.Name])
+				}
+				if got := col.Length; got != c.wantLen[col.Name] {
+					t.Errorf("列 %s Length = %d, want %d", col.Name, got, c.wantLen[col.Name])
+				}
+			}
+		})
 	}
 }
