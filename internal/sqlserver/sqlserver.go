@@ -848,6 +848,15 @@ func bulkPrep(v interface{}, dbType string) interface{} {
 		base = base[:i]
 	}
 	switch base {
+	case "TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT", "INT2", "INT4", "INT8":
+		// go-ora 扫描 Oracle NUMBER 列时可能返回自定义 decimal，经 oracle.normalize
+		// 转成字符串保精度；但 go-mssqldb 的 BulkCopy 对整数列只接受
+		// int/int32/int64/float32/float64，字符串会报
+		// "invalid type for int column: string"（oracle2sqlserver 的 NUMBER(10) 列）。
+		// 只在目标列确为整数类型时解析，且失败时保留原值，不静默改数据。
+		if n, ok := bulkIntFromString(v); ok {
+			return n
+		}
 	case "BIT", "BOOL":
 		if v == nil {
 			return nil // 可空 BIT 列的 NULL 必须保留为 NULL，否则会被 toBool 误写成 false(0)
@@ -873,6 +882,10 @@ func bulkPrep(v interface{}, dbType string) interface{} {
 		}
 	}
 	switch x := v.(type) {
+	case int8:
+		return int64(x)
+	case int16:
+		return int64(x)
 	case uint:
 		return int64(x)
 	case uint8:
@@ -885,6 +898,32 @@ func bulkPrep(v interface{}, dbType string) interface{} {
 		return int64(x)
 	}
 	return v
+}
+
+// bulkIntFromString 把字符串形式的整数（Oracle NUMBER 经归一化后的常见形态）
+// 转为 BulkCopy 接受的 int64。"1.0" 这类小数部分全为零的值也视为整数；
+// 无法解析或超出 int64 范围时返回 ok=false，由调用方保留原值。
+func bulkIntFromString(v interface{}) (int64, bool) {
+	var s string
+	switch x := v.(type) {
+	case string:
+		s = strings.TrimSpace(x)
+	case []byte:
+		s = strings.TrimSpace(string(x))
+	default:
+		return 0, false
+	}
+	if s == "" {
+		return 0, false
+	}
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		if strings.Trim(s[i+1:], "0") != "" {
+			return 0, false
+		}
+		s = s[:i]
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	return n, err == nil
 }
 
 // toBool 将各类值转为 SQL Server BIT 期望的 bool。

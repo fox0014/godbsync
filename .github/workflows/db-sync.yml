@@ -462,8 +462,8 @@ jobs:
       - name: validate（增量后仍一致）
         run: ./godbsync validate -config ci-full.yaml
 
-      # 断点续传回归：只在 mysql2mysql 跑。2 万行 + batch_size=10 让 full 不可能在
-      # 中断前跑完；杀进程后先断言断点已落盘且目标只写了一半，再重跑校验一致性。
+      # 断点续传回归：只在 mysql2mysql 跑。轮询目标行数到半程即杀进程，
+      # 先断言断点已落盘且目标只写了一半，再重跑校验一致性。
       - name: full 中断后续传（mysql2mysql）
         if: matrix.name == 'mysql2mysql'
         env:
@@ -511,7 +511,20 @@ jobs:
           ./godbsync init -config ci-resume.yaml
           ./godbsync full -config ci-resume.yaml > resume-first.log 2>&1 &
           pid=$!
-          sleep 2
+          # 固定 sleep 会随 runner 速度漂移：同步若已跑完再 kill，partial 会是 20000，
+          # 断点用例直接失效。改为轮询目标行数，到半程立即 kill，保证落在 (0, 20000)。
+          partial=0
+          for i in $(seq 1 200); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              break
+            fi
+            partial=$(docker exec "$DST_CID" mysql -uroot -p"$DB_PASS" -N -B dstdb \
+              -e "SELECT COUNT(*) FROM T_RESUME" 2>/dev/null || echo 0)
+            if [ "$partial" -ge 5000 ]; then
+              break
+            fi
+            sleep 0.05
+          done
           kill -9 "$pid" 2>/dev/null || true
           wait "$pid" 2>/dev/null || true
 

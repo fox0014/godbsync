@@ -504,3 +504,45 @@ func TestBulkPrep_BinaryPassthrough(t *testing.T) {
 		t.Errorf("非二进制列不应转换, got %v", got)
 	}
 }
+
+// CI oracle2sqlserver 的 T_TYPES.ID / T_RESERVED."ORDER" / T_NOPK.K1：
+// Oracle NUMBER(10) 扫描值可能是自定义 decimal，经 oracle.normalize 变成字符串，
+// go-mssqldb 的 BulkCopy 整数列不接受 string，必须在目标端转成 int64。
+func TestBulkPrep_IntStringToInt64(t *testing.T) {
+	for _, dbType := range []string{"TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT", "INT(10)", "BIGINT(19)"} {
+		got := bulkPrep("100", dbType)
+		if n, ok := got.(int64); !ok || n != 100 {
+			t.Errorf("bulkPrep(\"100\", %q) = %v (%T), want int64(100)", dbType, got, got)
+		}
+	}
+	for _, c := range []struct {
+		in   interface{}
+		want int64
+	}{
+		{"-9223372036854775808", -9223372036854775808},
+		{[]byte("42"), 42},
+		{"1.0", 1},
+		{int8(-8), -8},
+		{int16(16), 16},
+		{uint16(32), 32},
+	} {
+		got := bulkPrep(c.in, "INT")
+		if n, ok := got.(int64); !ok || n != c.want {
+			t.Errorf("bulkPrep(%v, INT) = %v (%T), want int64(%d)", c.in, got, got, c.want)
+		}
+	}
+	// 无法安全转成整数的字符串必须原样保留，交给驱动报错，避免静默写入错误值。
+	for _, c := range []struct {
+		in     string
+		dbType string
+	}{
+		{"abc", "INT"},
+		{"1.25", "INT"}, // NUMBER(10,2) 源列不会映射到整数列，但误配时不能截断
+		{"9223372036854775808", "BIGINT"},
+		{"100", "DECIMAL(10,2)"},
+	} {
+		if got := bulkPrep(c.in, c.dbType); got != c.in {
+			t.Errorf("bulkPrep(%q, %q) = %v (%T), want 原字符串", c.in, c.dbType, got, got)
+		}
+	}
+}

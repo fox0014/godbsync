@@ -95,7 +95,9 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o godbsync.exe .
   目标表无主键时退化为普通 `INSERT`）；
   `sqlserver.BulkUpsert` = `MERGE`（按目标表主键，`USING (VALUES ...) AS s` 子查询；
   无主键退化为普通 `INSERT`；分块受「2100 参数上限」与「单条语句 1000 行」双重约束；
-  主键按（连接,表）缓存于 `sync.Map`，避免每个批次重复查询 `INFORMATION_SCHEMA`）。
+  主键按（连接,表）缓存于 `sync.Map`，避免每个批次重复查询 `INFORMATION_SCHEMA`；
+  BulkCopy 按目标列类型预转换值（`bulkPrep`：整数列把 Oracle `NUMBER` 归一化后的字符串解析为 `int64`、
+  二进制列 `string`→`[]byte`、`BIT`→`bool`、`UNIQUEIDENTIFIER`→16 字节；解析失败保留原值交驱动报错））。
 - **Normalize**：Oracle 源把 `big.Int`/自定义 decimal 转字符串保精度；MySQL 源把 `[]byte`
   转字符串以便绑给 Oracle（否则被当 RAW）；SQL Server 源把 `[]byte` 转字符串，
   但 `UNIQUEIDENTIFIER`(16 字节) 须转规范 GUID 字符串（如 `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）
