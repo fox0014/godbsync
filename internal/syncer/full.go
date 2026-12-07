@@ -400,7 +400,11 @@ func (s *Syncer) transferFullConcurrent(t config.TableConfig, target string, col
 		return s.state.SetCheckpoint(target, anchorStr, anchorKind)
 	}
 
-	total, _, err := s.runConcurrentPipeline(target, colNames, batchSize, t.IgnoreErrors, false, reader, persist, tracker)
+	// 必须走幂等写入（与串行 transferFull 一致）：kill -9 / 崩溃中断时进程来不及
+	// 做最终 flush，断点只落在上一个安全点，而窗口提交后的若干批次已写进目标表。
+	// 续传从旧断点重读这些行时，普通 INSERT 会撞主键（Error 1062）；
+	// ON DUPLICATE KEY UPDATE / MERGE / ON CONFLICT 会把已写行安全覆盖。
+	total, _, err := s.runConcurrentPipeline(target, colNames, batchSize, t.IgnoreErrors, true, reader, persist, tracker)
 	if err != nil {
 		return total, nil, err
 	}
