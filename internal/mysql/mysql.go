@@ -30,6 +30,12 @@ func (w *Writer) BulkUpsert(ctx context.Context, db *sql.DB, target string, cols
 	return bulkUpsertTx(ctx, db, target, cols, rows, upsert)
 }
 
+// DeleteByPKs 按主键批量删除目标端行（dialect.RowDeleter 可选扩展，供 mirror 对账修复使用）。
+// 块大小按 MySQL 单条预处理语句的占位符硬上限（65535）折算。
+func (w *Writer) DeleteByPKs(ctx context.Context, db *sql.DB, target string, pkCols []string, keys [][]interface{}) (int64, error) {
+	return dialect.DeleteByPKsChunked(ctx, db, target, pkCols, keys, w.QuoteIdentifier, w.Placeholder, maxPlaceholders)
+}
+
 func (w *Writer) Truncate(db *sql.DB, table string) error { return Truncate(db, table) }
 
 func (w *Writer) TableExists(db *sql.DB, database, table string) (bool, error) {

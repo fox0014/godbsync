@@ -12,8 +12,20 @@ go test -race ./...                                  # CI Ubuntu（CGO_ENABLED=1
 go run honnef.co/go/tools/cmd/staticcheck@v0.7.0 ./... # 固定版本，匹配 go.mod 的 go 1.25
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o godbsync.exe .
 ```
-子命令：`init` / `full` / `incr` / `daemon` / `validate` / `monitor` / `checkpoint` / `version`。
+子命令：`init` / `full` / `incr` / `mirror` / `daemon` / `validate` / `monitor` / `checkpoint` / `version`。
 
+- `mirror`：对账与修复，`mode: mirror` 表的唯一入口（`full` 会跳过这类表）。
+  以「分块 + 源端 map + 目标端逐行探测」比对两侧：默认只出报告（`-report json` 出机器可读格式），
+  `--apply` 才写目标库；退出码 `0` 一致 / `1` 有差异 / `2` 执行出错（刻意与其它命令的「错误=1」区分，
+  否则告警无法区分「数据不一致」和「跑挂了」）。
+  引擎在 `internal/syncer/mirror.go`，单元格归一化在 `internal/syncer/canonical.go`，
+  行删除走可选接口 `dialect.RowDeleter`（四方言均已实现，公共分块逻辑在 `internal/dialect/delete.go`）。
+  删除五道护栏：`allow_delete` 默认关（命令行无开关）、源端 0 行而目标端非 0 直接拒绝、
+  待删比例超 `delete_ratio_guard` 整体拒绝、`backup_deleted` 先导出 TSV 到 `godbsync_deleted/`。
+  行身份：源端主键优先（不扫其他唯一索引）；无主键必须显式 `keys` 且不含可空列；
+  源端 keys 重复即中止（map 会折叠重复键，结果错得隐蔽）；`keys` 须为目标主键左前缀，
+  目标表无主键直接拒绝（upsert 会退化成 INSERT 写出重复行）。
+  精度差异（时间被目标列精度截断）单独计数，不计入待修复行数——逐行修永远收敛不了。
 - `monitor`：查看同步状态，两种形态（底层共用 `computeStatusRow`）：
   - `monitor -cli`：终端报告（等同原 `status` 子命令）。只读展示各表同步状态：读取进度后端（断点 anchor / 增量水位）作为「最后同步位置」；
     非 `--quick` 时额外实时统计源/目标行数做一致性校验（需源+目标双连接），状态判定
@@ -45,9 +57,12 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o godbsync.exe .
 `Writer`（目标）：`Open` / `BulkUpsert` / `Truncate` / `TableExists` / `ExecDDL` /
 `GenerateCreate` / `RowCount` / `PrimaryKey` / `QuoteIdentifier` / `Placeholder`。
 
-可选扩展接口（目前仅 `mysql` 实现，按 Go 接口断言启用，syncer 对未实现者零感知）：
-`TableMetaReader`（`TableMeta(db, tableRef)` 读源表 ENGINE/字符集/排序规则/注释）、
-`TableMetaWriter`（`GenerateCreateWithMeta(...)` 在表尾还原表级选项）。
+可选扩展接口（按 Go 接口断言启用，syncer 对未实现者零感知）：
+`TableMetaReader`（`TableMeta(db, tableRef)` 读源表 ENGINE/字符集/排序规则/注释，仅 `mysql` 实现）、
+`TableMetaWriter`（`GenerateCreateWithMeta(...)` 在表尾还原表级选项，仅 `mysql` 实现）、
+`RowDeleter`（`DeleteByPKs(ctx, db, table, pkCols, keys)` 按主键批量删除，四方言**全部**实现；
+公共分块逻辑在 `dialect/delete.go`：单列主键用 `col IN (...)`，多列展开成 `(a=? AND b=?) OR (...)`——
+Oracle 与 SQL Server 都不支持元组 `IN`；块大小按方言参数上限折算，整批一个事务）。
 
 ### 关键实现差异（已收进接口，syncer 不感知）
 - **类型映射与 DDL**：`oracle` 包内 `oracleType` 生成 Oracle DDL，`mysql` 包内 `mysqlType`
@@ -137,7 +152,7 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o godbsync.exe .
 ## 整库通配符同步
 - `tables[].name` 设为 `"*"` 表示匹配 `source` 指定库（MySQL 用 `database`、Oracle/SQL Server/PostgreSQL 用 `schema`，空时各自默认 `user_tables`/`dbo`/`public`）下的**所有基表**（自动排除视图与系统库表）。
 - 展开在 `syncer.Expand()` 中完成：遍历 `cfg.Tables`，遇 `name == "*"` 调用 `reader.ListTables` 枚举真实表名，生成同名、继承通配符条目 `mode`/`truncate`/`batch_size`/`ignore_errors` 的 `TableConfig`，再交给原有逐表流程（`init`/`full`/`incr`/`daemon`/`validate` 复用，编排零改动）。
-- 约束（`config.Validate()` 强制）：`target` 须省略或为 `"*"`（整库同名映射）；`mode` 仅允许 `full`（增量需逐表 `watermark`，故 `*` 不支持 `incremental`）；`name == "*"` 跳过标识符白名单校验，展开后的真实表名在 `ListTables` 中已保证合法。
+- 约束（`config.Validate()` 强制）：`target` 须省略或为 `"*"`（整库同名映射）；`mode` 允许 `full` 或 `mirror`（`incremental` 需逐表 `watermark`，故 `*` 不支持）；`name == "*"` 且 `mode: mirror` 时禁止配 `keys`（各表列名不同，无主键表须逐表配置）；`name == "*"` 跳过标识符白名单校验，展开后的真实表名在 `ListTables` 中已保证合法。
 - 已知限制：`monitor` / `status` / `checkpoint` 子命令仅读配置或进度后端、不连源库枚举，配置里写 `"*"` 时它们只显示模板条目；实际已同步的真实表名记录在进度后端，后续可增强为从进度后端读取。
 - **整库结构预检（防误清空/数据损坏）**：`full` 命令在写入/清空前调用 `syncer.PreSyncStructureCheck()`（仅当已展开即 `name == "*"` 时生效）。它对每张「已存在于目标库」的表读取源列、调用 `Writer.GenerateAlter` 比对目标表现有列：发现**目标缺列**生成 `ADD COLUMN`、**列类型不一致**生成 `MODIFY`/`ALTER COLUMN`，目标多出而源没有的列不参与（不误删业务列）。任一表结构不一致即打印完整变更 SQL 并**退出（返回非 0），且不执行任何 truncate / 写入，目标库保持原状**（还原语义）；目标表不存在的表跳过（将新建，无需比对）。该预检只读目标库、不执行 DDL。`GenerateAlter` 已加入 `dialect.Writer` 接口，四个方言各自实现（复用各自 `readerTableColumns` 与类型映射函数，类型差异用同一条类型映射函数双向重建后比对，确保同义类型不被误报）。
 

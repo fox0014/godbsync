@@ -380,6 +380,14 @@ func (w *Writer) BulkUpsert(ctx context.Context, db *sql.DB, target string, cols
 	return pgBulkUpsert(ctx, db, target, cols, rows, upsert)
 }
 
+// pgDeleteMaxParams 是 PostgreSQL 协议层的绑定参数上限。
+const pgDeleteMaxParams = 65535
+
+// DeleteByPKs 按主键批量删除目标端行（dialect.RowDeleter 可选扩展，供 mirror 对账修复使用）。
+func (w *Writer) DeleteByPKs(ctx context.Context, db *sql.DB, target string, pkCols []string, keys [][]interface{}) (int64, error) {
+	return dialect.DeleteByPKsChunked(ctx, db, target, pkCols, keys, w.QuoteIdentifier, w.Placeholder, pgDeleteMaxParams)
+}
+
 func (w *Writer) Truncate(db *sql.DB, table string) error { return pgTruncate(db, table) }
 
 func (w *Writer) TableExists(db *sql.DB, database, table string) (bool, error) {

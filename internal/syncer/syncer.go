@@ -26,6 +26,8 @@ import (
 //   - progress.go    ：进度追踪器 progressTracker
 //   - wmwindow.go    ：有序水位/断点窗口 wmWindow
 //   - validate.go    ：一致性校验 ValidateBoundary 与校验逻辑
+//   - mirror.go      ：对账与修复 Mirror（分块比对、差异定位、删除护栏、修复写入）
+//   - canonical.go   ：对账用的单元格归一化编码与行指纹
 //   - utils.go       ：表名/列名辅助
 type Syncer struct {
 	cfg      *config.Config

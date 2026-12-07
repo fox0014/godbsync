@@ -54,6 +54,8 @@ func Execute() int {
 	addr := fs.String("addr", ":8080", "monitor 模式：HTTP 监听地址（如 :8080 或 127.0.0.1:9000）")
 	refresh := fs.Duration("refresh", 2*time.Second, "monitor 模式：前端自动刷新间隔（如 2s）")
 	cli := fs.Bool("cli", false, "monitor 模式：终端报告（等同原 status 子命令）")
+	apply := fs.Bool("apply", false, "mirror 模式：实际执行修复（默认只比对出报告，不修改目标库）")
+	reportFmt := fs.String("report", "", "mirror 模式：报告格式，json 表示机器可读输出")
 	_ = fs.Parse(args[1:])
 
 	if cmdName == "version" || cmdName == "-v" || cmdName == "--version" {
@@ -70,7 +72,7 @@ func Execute() int {
 	// 避免落到下方「其余命令」分支误开源/目标业务库连接。
 	known := map[string]bool{
 		"checkpoint": true, "monitor": true, "init": true, "full": true,
-		"incr": true, "daemon": true, "validate": true,
+		"incr": true, "daemon": true, "validate": true, "mirror": true,
 	}
 	if !known[cmdName] {
 		printUsage()
@@ -176,15 +178,24 @@ func Execute() int {
 
 	// 构造状态后端（水位表/断点表所在位置）。
 	// MySQL 后端优先使用独立配置的 state.mysql；未配置时回退复用目标 MySQL 连接。
-	st, extra, err := openStateBackend(cfg, stateKind, statePath, mdb)
-	if err != nil {
-		log.Errorf("构造进度后端失败: %v", err)
-		return 1
+	//
+	// mirror 只做对账与修复，既不写断点也不读水位，不依赖进度后端；
+	// 为它跳过构造，避免「只跑一次对账」就凭空生成一个 SQLite 进度文件。
+	var (
+		st    state.Backend
+		extra *sql.DB
+	)
+	if cmdName != "mirror" {
+		st, extra, err = openStateBackend(cfg, stateKind, statePath, mdb)
+		if err != nil {
+			log.Errorf("构造进度后端失败: %v", err)
+			return 1
+		}
+		if extra != nil {
+			defer extra.Close()
+		}
+		defer st.Close()
 	}
-	if extra != nil {
-		defer extra.Close()
-	}
-	defer st.Close()
 
 	s := syncer.New(cfg, odb, mdb, reader, writer, st, log.WithField("app", "godbsync"))
 
@@ -217,17 +228,33 @@ func Execute() int {
 		}
 		log.Infof("init 完成")
 	case "full":
+		// mirror 表不参与全量：它是「对账对齐」策略，全量重灌会清空目标表，
+		// 与 mirror 的「只动差异行、目标端全程可读」完全相反。
+		tables := s.Tables(filter)
+		runTables := make([]config.TableConfig, 0, len(tables))
+		runNames := make([]string, 0, len(tables))
+		for _, t := range tables {
+			if t.IsMirror() {
+				log.Warnf("表 %s 为 mirror 模式，full 不处理（请用 mirror 命令对账）", t.Name)
+				continue
+			}
+			runTables = append(runTables, t)
+			runNames = append(runNames, t.Name)
+		}
+		if len(runTables) == 0 {
+			log.Errorf("没有可全量同步的表（配置中的表均为 mirror 模式）")
+			return 1
+		}
 		// 整库同步（通配符 *）结构预检：任意目标表结构不一致时打印变更SQL并退出，
 		// 不执行 truncate/写入，目标库保持原状（还原语义）。该预检保持 fail-fast。
-		if err := s.PreSyncStructureCheck(filter); err != nil {
+		if err := s.PreSyncStructureCheck(runNames); err != nil {
 			log.Errorf("%v", err)
 			return 1
 		}
 		// 表级同步改为容错继续：单表失败不阻断整库，结尾统一汇总成功/失败表数与失败表清单。
 		// 已成功的表数据保留（幂等 upsert + 断点），失败表可用 -table 过滤针对性重跑。
-		tables := s.Tables(filter)
 		var failedTables []string
-		for _, t := range tables {
+		for _, t := range runTables {
 			boundary, err := s.FullSync(t, *fresh)
 			if err != nil {
 				log.Errorf("全量同步 %s 失败: %v", t.Name, err)
@@ -242,9 +269,9 @@ func Execute() int {
 				}
 			}
 		}
-		ok := len(tables) - len(failedTables)
+		ok := len(runTables) - len(failedTables)
 		log.Infof("整库全量同步完成：共 %d 张表，成功 %d，失败 %d",
-			len(tables), ok, len(failedTables))
+			len(runTables), ok, len(failedTables))
 		if len(failedTables) > 0 {
 			log.Errorf("失败表：%s", strings.Join(failedTables, ", "))
 			return 1
@@ -252,7 +279,11 @@ func Execute() int {
 	case "incr":
 		for _, t := range s.Tables(filter) {
 			if t.ResolveMode() != "incremental" {
-				log.Warnf("表 %s 非增量模式（mode=%s），跳过", t.Name, t.ResolveMode())
+				if t.IsMirror() {
+					log.Warnf("表 %s 为 mirror 模式，incr 不处理（请用 mirror 命令或由 daemon 定时对账）", t.Name)
+				} else {
+					log.Warnf("表 %s 非增量模式（mode=%s），跳过", t.Name, t.ResolveMode())
+				}
 				continue
 			}
 			newWM, err := s.IncrementalSync(t)
@@ -271,8 +302,10 @@ func Execute() int {
 				}
 			}
 		}
+	case "mirror":
+		return runMirror(s, cfg, filter, *apply, *reportFmt, log)
 	case "daemon":
-		return runDaemon(s, filter, *interval, cfg.ResolveAutoValidate(), log)
+		return runDaemon(s, cfg, filter, *interval, cfg.ResolveAutoValidate(), log)
 	case "validate":
 		failed := false
 		for _, t := range s.Tables(filter) {
@@ -359,49 +392,100 @@ func openStateBackend(cfg *config.Config, stateKind, statePath string, target *s
 	return state.NewMySQLBackend(target), nil, nil
 }
 
-// runDaemon 循环执行增量同步，直到收到退出信号。
-func runDaemon(s *syncer.Syncer, filter []string, interval time.Duration, autoValidate bool, log *logrus.Logger) int {
+// runDaemon 常驻运行：增量表按 -interval 轮询，mirror 表按各自的 mirror.interval 对账。
+//
+// 两类表串行执行而不是各开一个 goroutine：对账要两侧全表读，与增量同时跑会抢 IO；
+// 串行也天然保证「同一张表不会有两个写者」，不需要额外的链路锁。
+func runDaemon(s *syncer.Syncer, cfg *config.Config, filter []string, interval time.Duration, autoValidate bool, log *logrus.Logger) int {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
-	tables := s.Tables(filter)
-	incrTables := make([]config.TableConfig, 0, len(tables))
-	for _, t := range tables {
-		if t.ResolveMode() == "incremental" {
+	type mirrorJob struct {
+		t    config.TableConfig
+		opts config.MirrorOptions
+		next time.Time
+	}
+	var (
+		incrTables []config.TableConfig
+		mirrorJobs []*mirrorJob
+	)
+	for _, t := range s.Tables(filter) {
+		switch t.ResolveMode() {
+		case "incremental":
 			incrTables = append(incrTables, t)
-		} else {
-			log.Warnf("daemon 跳过非增量表 %s（mode=%s）", t.Name, t.ResolveMode())
+		case "mirror":
+			opts := cfg.ResolveMirror(t)
+			mirrorJobs = append(mirrorJobs, &mirrorJob{t: t, opts: opts, next: time.Now()})
+			log.Infof("daemon 对账表 %s：每 %s 一次，auto_apply=%v，allow_delete=%v",
+				t.Name, opts.Interval, opts.AutoApply, opts.AllowDelete)
+		default:
+			log.Warnf("daemon 跳过表 %s（mode=%s）", t.Name, t.ResolveMode())
 		}
 	}
-	if len(incrTables) == 0 {
-		log.Errorf("没有可增量同步的表，请检查配置 mode=incremental 与 watermark")
+	if len(incrTables) == 0 && len(mirrorJobs) == 0 {
+		log.Errorf("没有可定时同步的表（需要 mode=incremental 或 mode=mirror）")
 		return 1
 	}
 
-	log.Infof("进入 daemon 模式，每 %s 轮询一次，Ctrl+C 退出", interval)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	log.Infof("进入 daemon 模式，增量每 %s 轮询一次，Ctrl+C 退出", interval)
+	var incrTick <-chan time.Time
+	if len(incrTables) > 0 {
+		tk := time.NewTicker(interval)
+		defer tk.Stop()
+		incrTick = tk.C
+	}
+	var mirrorTick <-chan time.Time
+	if len(mirrorJobs) > 0 {
+		// 对账间隔以小时计，用 1s 的节拍检查是否到期即可，开销可忽略。
+		tk := time.NewTicker(time.Second)
+		defer tk.Stop()
+		mirrorTick = tk.C
+	}
+
 	for {
-		round := time.Now()
-		for _, t := range incrTables {
-			newWM, err := s.IncrementalSync(t)
-			if err != nil {
-				log.Errorf("增量同步 %s 失败: %v", t.Name, err)
-				continue
-			}
-			if autoValidate {
-				var boundary *syncer.ValidateBoundary
-				if newWM != nil && t.Watermark != "" {
-					boundary = &syncer.ValidateBoundary{Column: t.Watermark, Value: newWM}
-				}
-				if err := s.Validate(t, boundary); err != nil {
-					log.Errorf("校验 %s 失败: %v", t.Name, err)
-				}
-			}
-		}
-		log.Infof("本轮增量同步耗时 %s", time.Since(round))
 		select {
-		case <-ticker.C:
+		case <-incrTick:
+			round := time.Now()
+			for _, t := range incrTables {
+				newWM, err := s.IncrementalSync(t)
+				if err != nil {
+					log.Errorf("增量同步 %s 失败: %v", t.Name, err)
+					continue
+				}
+				if autoValidate {
+					var boundary *syncer.ValidateBoundary
+					if newWM != nil && t.Watermark != "" {
+						boundary = &syncer.ValidateBoundary{Column: t.Watermark, Value: newWM}
+					}
+					if err := s.Validate(t, boundary); err != nil {
+						log.Errorf("校验 %s 失败: %v", t.Name, err)
+					}
+				}
+			}
+			log.Infof("本轮增量同步耗时 %s", time.Since(round))
+		case now := <-mirrorTick:
+			for _, job := range mirrorJobs {
+				if now.Before(job.next) {
+					continue
+				}
+				// 先推进下次时间再执行：单次对账耗时超过间隔时，下一轮自然跳过，
+				// 不会因为「跑得慢」而堆积出两个写同一张表的进程。
+				job.next = now.Add(job.opts.Interval)
+				rep, err := s.Mirror(job.t, job.opts.AutoApply)
+				if err != nil {
+					log.Errorf("对账 %s 失败: %v", job.t.Name, err)
+					continue
+				}
+				switch {
+				case rep.HasDiff():
+					log.Warnf("对账 %s 发现差异：插入 %d、更新 %d、删除 %d（auto_apply=%v）",
+						job.t.Name, rep.Inserts, rep.Updates, rep.Deletes, job.opts.AutoApply)
+				case rep.Precision > 0:
+					log.Warnf("对账 %s 无数据差异，但有 %d 行仅精度不同（建议对齐列精度）", job.t.Name, rep.Precision)
+				default:
+					log.Infof("对账 %s 一致（源 %d 行）", job.t.Name, rep.SourceRows)
+				}
+			}
 		case <-stop:
 			log.Infof("收到退出信号，daemon 停止")
 			return 0
@@ -584,7 +668,8 @@ func printUsage() {
   init      根据源表在目标侧建表（含水位表）
   full      全量同步（支持断点续传；可选先清空目标表）
   incr      增量同步（基于水位列推进）
-  daemon    以固定间隔循环执行增量同步
+  mirror    对账：比对源/目标两侧差异，默认只出报告，-apply 时修复
+  daemon    常驻运行：增量按间隔轮询，mirror 表按 mirror.interval 定时对账
   validate  对比源端与目标端两侧行数
   monitor   查看同步状态：终端报告（-cli）或启动内嵌 Web 服务（-web/默认，http://:8080/）
   checkpoint 查看或清除全量断点（godbsync_checkpoint）
@@ -596,15 +681,24 @@ func printUsage() {
   -log    string   日志级别 debug/info/warn/error（覆盖配置文件）
   -interval duration  daemon 轮询间隔（默认 30s）
   -fresh    bool      full 模式专用：忽略已有断点，从头全量同步
+  -apply    bool      mirror 模式专用：实际执行修复（默认只比对，不修改目标库）
+  -report   string    mirror 模式专用：json 表示输出机器可读报告
   -clear    bool      checkpoint 模式专用：清除断点（需配合 -table 或 -all）
   -all      bool      checkpoint -clear 专用：清除全部表断点（不与 -table 共用）
   -state    string    进度存储后端（覆盖配置文件 state 段）：
                           file[=/path/db]（SQLite 本地文件）或 mysql（存入独立进度库，需在 state.mysql 段配置连接）
 
+mirror 退出码:
+  0 两侧一致（或 apply 后已收敛）   1 存在差异   2 执行出错
+
 示例:
   godbsync init -config config.yaml
   godbsync full -config config.yaml -table EMPLOYEES
   godbsync full -config config.yaml -table EMPLOYEES -fresh
+  godbsync mirror -config config.yaml                       # 对账，只出报告（差异时退出码 1）
+  godbsync mirror -config config.yaml --apply               # 对账并修复插入/更新
+  godbsync mirror -config config.yaml --apply -table T_ORDER
+  godbsync mirror -config config.yaml -report json > diff.json
   godbsync daemon -config config.yaml -interval 1m
   godbsync checkpoint                                    # 列出全部表断点
   godbsync checkpoint -table EMPLOYEES                   # 查看单表断点

@@ -56,13 +56,19 @@ godbsync daemon -config config.yaml -interval 1m
 # 5) 数据校验（行数比对 + 主键抽样内容校验）
 godbsync validate -config config.yaml
 
-# 6) 查看同步状态（断点/水位 + 源/目标实时行数一致性）
+# 6) 对账与修复（mode: mirror 专用）
+godbsync mirror -config config.yaml                          # 只比对出报告，有差异时退出码 1
+godbsync mirror -config config.yaml --apply                  # 顺手修复插入/更新（删除另受 allow_delete 管辖）
+godbsync mirror -config config.yaml -table T_ORDER           # 只对指定表
+godbsync mirror -config config.yaml -report json > diff.json # 机器可读报告
+
+# 7) 查看同步状态（断点/水位 + 源/目标实时行数一致性）
 godbsync monitor -cli -config config.yaml                  # 终端展示各表状态（含实时行数一致性）
 godbsync monitor -cli -config config.yaml --watch 2s      # 每 2s 刷新一次
 godbsync monitor -cli -config config.yaml --quick         # 仅读断点/水位，不连库、不统计行数
 godbsync monitor -config config.yaml                       # 启动 Web 仪表盘（默认 :8080）
 
-# 7) 断点管理
+# 8) 断点管理
 godbsync checkpoint                    # 列出全部断点
 godbsync checkpoint -table EMPLOYEES   # 查看单表
 godbsync checkpoint -clear -table EMPLOYEES  # 清除单表断点
@@ -103,6 +109,48 @@ godbsync monitor -config config.yaml -table EMPLOYEES,DEPT
 - `-table`：逗号分隔的表名过滤（匹配源表名或目标表名）。
 - `Ctrl+C` 优雅停止。
 - 数据接口：`GET /api/status` 返回 JSON（`source`/`target`/`tables`/`state_counts` 等），便于接入自有监控/告警系统。
+
+## 对账与修复（mirror）
+
+增量同步只追「水位列之后新增或变更的行」，因此有三件事它永远做不到：**源端删除不会同步到目标端**、**改了非水位列的行抓不到**、**校验发现不一致也没法修**。`mode: mirror` 补的就是这三件事：每次运行把目标端对齐源端，包括补漏、改错、删除。
+
+```yaml
+tables:
+  - name: T_ORDER
+    mode: mirror              # 不再需要 watermark
+    keys: [ORDER_NO]          # 可省略：默认用主键
+    mirror:
+      interval: 6h            # daemon 中的对账频率（手动跑不受它影响）
+      auto_apply: true        # 定时对账发现差异时是否自动修复插入/更新
+      allow_delete: false     # 删除总闸，默认关闭
+      delete_ratio_guard: 0.1 # 单次删除超过目标端 10% 就拒绝执行
+      chunk_rows: 200000      # 每块读取行数，决定比对内存占用
+      compare_columns: []     # 空=全列；可用来排除大字段
+      lob_compare: length     # 大字段策略：length / full / skip
+      treat_empty_as_null: true
+      backup_deleted: false   # 删除前把整行导出到 godbsync_deleted/
+```
+
+**行身份（keys）规则**：源端有主键就直接用主键，不扫描其他唯一索引；源端没有主键时必须显式配 `keys`，且不允许含可空列（`WHERE col = NULL` 永不成立）。同一份 `keys` 在源端若出现重复，对账会立即中止而不是静默覆盖——重复行会让 map 折叠，结果错得很隐蔽。
+
+**运行方式**
+
+| 动作 | 命令 | 说明 |
+| --- | --- | --- |
+| 只比对 | `godbsync mirror` | 默认行为，不写目标库；有差异退出码 1，可直接挂 cron 告警 |
+| 修复 | `godbsync mirror --apply` | 插入与更新走现有幂等 upsert，删除另受 `allow_delete` 管辖 |
+| 定时 | `godbsync daemon` | 增量按 `-interval`，mirror 表按各自的 `mirror.interval`，串行执行 |
+
+**五道删除护栏**：`allow_delete` 默认关，只有配置能开；命令行不提供开关；源端读到 0 行而目标端非 0 直接拒绝（最常见成因是连错库或权限不全）；待删比例超过 `delete_ratio_guard` 整体拒绝；`backup_deleted` 时先把待删整行导出成 TSV。
+
+**算法要点**：按 `keys` 首列的数值区间分块（值域取两侧 MIN/MAX 的并集，否则目标端独有的边界行永远删不掉），源端读成「键 → 指纹」的 map，目标端逐行探测——只比相等不比大小，绕开跨库排序规则不一致导致的游标错位。指纹不同的行会从源端批量重读并逐列定位，报告按列聚类。
+
+**已知边界**
+
+- 每次都要两侧全表读一遍，适合夜间核对，不是秒级复制（要秒级得上 CDC，代价是生产库开 binlog/LogMiner）。
+- 每张表独立时间点读取，跨表外键的瞬时一致性不保证，不等于一致性备份。
+- 时间被目标端列精度截断（`DATETIME(6)` → `DATETIME(0)`）只计入「精度差异」，不计入待修复行数——这类差异逐行修也收敛不了，应该改表结构。
+- 与 `full` / `incr` 互斥：`mode` 三选一，`full` 会跳过 `mode: mirror` 的表。
 
 ## 配置
 

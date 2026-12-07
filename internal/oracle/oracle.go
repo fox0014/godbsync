@@ -403,6 +403,16 @@ func (w *Writer) BulkUpsert(ctx context.Context, db *sql.DB, target string, cols
 	return oracleBulkUpsert(ctx, db, target, cols, rows, upsert)
 }
 
+// oracleDeleteMaxParams 是 Oracle 单条语句的绑定参数上限。
+// IN 列表超过 1000 项会报 ORA-01795；多列主键展开成 OR 条件时同样受表达式数量限制，
+// 故统一按 1000 折算块大小（单块行数 = 1000 / 主键列数）。
+const oracleDeleteMaxParams = 1000
+
+// DeleteByPKs 按主键批量删除目标端行（dialect.RowDeleter 可选扩展，供 mirror 对账修复使用）。
+func (w *Writer) DeleteByPKs(ctx context.Context, db *sql.DB, target string, pkCols []string, keys [][]interface{}) (int64, error) {
+	return dialect.DeleteByPKsChunked(ctx, db, target, pkCols, keys, quoteID, w.Placeholder, oracleDeleteMaxParams)
+}
+
 func (w *Writer) Truncate(db *sql.DB, table string) error { return oracleTruncate(db, table) }
 
 func (w *Writer) TableExists(db *sql.DB, database, table string) (bool, error) {

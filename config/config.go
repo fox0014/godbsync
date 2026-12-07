@@ -157,6 +157,123 @@ func (c DBConfig) postgresqlDSN() string {
 	return u.String()
 }
 
+// mirror 模式的默认取值。集中在这里，避免默认值散落在引擎与校验两处。
+const (
+	// DefaultMirrorInterval 是 daemon 中对账的默认间隔。
+	// 对账每次都要两侧全表读一遍，频率远低于增量（默认 30s），故以小时计。
+	DefaultMirrorInterval = time.Hour
+	// DefaultMirrorChunkRows 是单块读取行数的默认值。
+	// 只影响比对时的内存占用（约 chunk_rows × (键 + 32 字节指纹)），不影响单表总耗时。
+	DefaultMirrorChunkRows = 200000
+	// DefaultDeleteRatioGuard 是单次删除行数占目标端总行数的默认上限。
+	// 超过即拒绝执行：源端连错库或权限不全时读到空表，会把目标库整表删光。
+	DefaultDeleteRatioGuard = 0.1
+)
+
+// MirrorConfig 是 mirror 模式（对账 / 对齐）的表级参数。
+//
+// 布尔与比例字段用指针：顶层 mirror_defaults 可以统一打开某个开关，
+// 表级必须还能用 false / 0 把它显式关回去。若用值类型，零值会被误判成「未配置」。
+type MirrorConfig struct {
+	Interval         string   `yaml:"interval"`            // daemon 中的对账频率（如 6h），默认 1h
+	AutoApply        *bool    `yaml:"auto_apply"`          // 定时对账发现差异时自动修复（插入/更新），默认 true
+	AllowDelete      *bool    `yaml:"allow_delete"`        // 删除总闸，默认 false（唯一能删数据的开关）
+	DeleteRatioGuard *float64 `yaml:"delete_ratio_guard"`  // 单次删除比例上限（0~1），默认 0.1
+	ChunkRows        int      `yaml:"chunk_rows"`          // 每块读取行数，默认 200000
+	CompareColumns   []string `yaml:"compare_columns"`     // 仅比对这些列（空=全列）；可用来排除大字段
+	LOBCompare       string   `yaml:"lob_compare"`         // 大字段策略 length / full / skip，默认 length
+	TreatEmptyAsNull *bool    `yaml:"treat_empty_as_null"` // 空串视作 NULL，默认 true（Oracle 语义）
+	BackupDeleted    *bool    `yaml:"backup_deleted"`      // 删除前把整行备份，默认 false
+}
+
+// MirrorOptions 是 MirrorConfig 合并默认值后的最终形态，供同步引擎直接使用。
+type MirrorOptions struct {
+	Interval         time.Duration
+	AutoApply        bool
+	AllowDelete      bool
+	DeleteRatioGuard float64
+	ChunkRows        int
+	CompareColumns   []string
+	LOBCompare       string
+	TreatEmptyAsNull bool
+	BackupDeleted    bool
+}
+
+// mergeMirrorConfig 用 over 覆盖 base 中「已配置」的字段，未配置的字段保留 base。
+// 布尔/比例字段按指针是否为 nil 判断是否配置，故 false 与 0 都能覆盖上层。
+func mergeMirrorConfig(base, over MirrorConfig) MirrorConfig {
+	out := base
+	if over.Interval != "" {
+		out.Interval = over.Interval
+	}
+	if over.AutoApply != nil {
+		out.AutoApply = over.AutoApply
+	}
+	if over.AllowDelete != nil {
+		out.AllowDelete = over.AllowDelete
+	}
+	if over.DeleteRatioGuard != nil {
+		out.DeleteRatioGuard = over.DeleteRatioGuard
+	}
+	if over.ChunkRows > 0 {
+		out.ChunkRows = over.ChunkRows
+	}
+	if len(over.CompareColumns) > 0 {
+		out.CompareColumns = over.CompareColumns
+	}
+	if over.LOBCompare != "" {
+		out.LOBCompare = over.LOBCompare
+	}
+	if over.TreatEmptyAsNull != nil {
+		out.TreatEmptyAsNull = over.TreatEmptyAsNull
+	}
+	if over.BackupDeleted != nil {
+		out.BackupDeleted = over.BackupDeleted
+	}
+	return out
+}
+
+// ResolveMirror 返回某张表最终的 mirror 参数（顶层 mirror_defaults 为底，表级覆盖）。
+func (c *Config) ResolveMirror(t TableConfig) MirrorOptions {
+	m := mergeMirrorConfig(c.MirrorDefaults, t.Mirror)
+	opts := MirrorOptions{
+		Interval:         DefaultMirrorInterval,
+		AutoApply:        true,
+		AllowDelete:      false,
+		DeleteRatioGuard: DefaultDeleteRatioGuard,
+		ChunkRows:        DefaultMirrorChunkRows,
+		CompareColumns:   m.CompareColumns,
+		LOBCompare:       "length",
+		TreatEmptyAsNull: true,
+		BackupDeleted:    false,
+	}
+	if d, err := time.ParseDuration(m.Interval); err == nil && d > 0 {
+		opts.Interval = d
+	}
+	if m.AutoApply != nil {
+		opts.AutoApply = *m.AutoApply
+	}
+	if m.AllowDelete != nil {
+		opts.AllowDelete = *m.AllowDelete
+	}
+	if m.DeleteRatioGuard != nil {
+		opts.DeleteRatioGuard = *m.DeleteRatioGuard
+	}
+	if m.ChunkRows > 0 {
+		opts.ChunkRows = m.ChunkRows
+	}
+	if m.LOBCompare != "" {
+		opts.LOBCompare = strings.ToLower(m.LOBCompare)
+	}
+	if m.TreatEmptyAsNull != nil {
+		opts.TreatEmptyAsNull = *m.TreatEmptyAsNull
+	}
+	if m.BackupDeleted != nil {
+		opts.BackupDeleted = *m.BackupDeleted
+	}
+	return opts
+}
+
 // TableConfig 单张表的同步配置。
 type TableConfig struct {
 	Name                 string            `yaml:"name"`
@@ -164,6 +281,8 @@ type TableConfig struct {
 	Target               string            `yaml:"target"`
 	Mode                 string            `yaml:"mode"`
 	Watermark            string            `yaml:"watermark"`
+	Keys                 []string          `yaml:"keys"`
+	Mirror               MirrorConfig      `yaml:"mirror"`
 	BatchSize            int               `yaml:"batch_size"`
 	Truncate             bool              `yaml:"truncate"`
 	IgnoreErrors         bool              `yaml:"ignore_errors"`
@@ -203,6 +322,7 @@ type Config struct {
 	Target                      DBConfig      `yaml:"target"`
 	State                       StateConfig   `yaml:"state"`
 	Tables                      []TableConfig `yaml:"tables"`
+	MirrorDefaults              MirrorConfig  `yaml:"mirror_defaults"`
 	Workers                     int           `yaml:"workers"`
 	LogLevel                    string        `yaml:"log_level"`
 	AutoValidate                *bool         `yaml:"auto_validate"`
@@ -393,6 +513,9 @@ func (c *Config) Validate() error {
 	if len(c.Tables) == 0 {
 		return fmt.Errorf("未配置任何待同步表（tables 为空）")
 	}
+	if err := validateMirrorConfig(-1, c.MirrorDefaults); err != nil {
+		return err
+	}
 	if c.State.Backend != "" && c.State.Backend != "sqlite" && c.State.Backend != "mysql" {
 		return fmt.Errorf("state.backend 必须为 sqlite 或 mysql，当前为 %q", c.State.Backend)
 	}
@@ -401,16 +524,18 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("tables[%d].name 不能为空", i)
 		}
 		if t.Name == "*" {
-			// 通配符整库同步：目标须同名映射；整库仅支持全量（增量需逐表指定 watermark）。
+			// 通配符整库同步：目标须同名映射；整库仅支持全量与对账（增量需逐表指定 watermark）。
 			if t.Target != "" && t.Target != "*" {
 				return fmt.Errorf("tables[%d].name 为通配符 * 时 target 须省略或为 *（整库同名映射）", i)
 			}
-			mode := t.Mode
-			if mode == "" {
-				mode = "full"
-			}
+			mode := t.ResolveMode()
 			if mode == "incremental" {
-				return fmt.Errorf("tables[%d].name 为通配符 * 仅支持 full 模式（增量需逐表指定 watermark）", i)
+				return fmt.Errorf("tables[%d].name 为通配符 * 仅支持 full 或 mirror 模式（增量需逐表指定 watermark）", i)
+			}
+			if mode == "mirror" && len(t.Keys) > 0 {
+				// 展开后的各表列名不同，一份 keys 不可能通用；
+				// 无主键表须改用逐表条目单独配置 keys。
+				return fmt.Errorf("tables[%d].name 为通配符 * 时不能指定 keys（各表列名不同），请对无主键表逐表配置", i)
 			}
 			// 通配符条目跳过标识符逐字段校验：展开后的真实表名在 syncer 中已保证合法。
 			continue
@@ -435,15 +560,61 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("tables[%d].column_mapping 的目标列名 %q 含非法字符（仅允许字母、数字、下划线）", i, tgt)
 			}
 		}
-		mode := t.Mode
-		if mode == "" {
-			mode = "full"
+		for j, k := range t.Keys {
+			if !validIdentifier(k) {
+				return fmt.Errorf("tables[%d].keys[%d]=%q 含非法字符（仅允许字母、数字、下划线）", i, j, k)
+			}
 		}
-		if mode != "full" && mode != "incremental" {
-			return fmt.Errorf("tables[%d].mode 必须为 full 或 incremental，当前为 %q", i, t.Mode)
+		if err := validateMirrorConfig(i, t.Mirror); err != nil {
+			return err
 		}
-		if mode == "incremental" && t.Watermark == "" {
-			return fmt.Errorf("tables[%d] 为增量模式，必须指定 watermark 列", i)
+		// 用 ResolveMode 而非原始 Mode：mode 值大小写不敏感，写 Mirror 也应被识别。
+		switch t.ResolveMode() {
+		case "full":
+		case "incremental":
+			if t.Watermark == "" {
+				return fmt.Errorf("tables[%d] 为增量模式，必须指定 watermark 列", i)
+			}
+		case "mirror":
+			// mirror 按行身份（keys 或主键）对账，不依赖水位列；
+			// keys 是否可用（是否唯一、是否目标主键左前缀）只能在运行时拿到表结构后判定。
+		default:
+			return fmt.Errorf("tables[%d].mode 必须为 full、incremental 或 mirror，当前为 %q", i, t.Mode)
+		}
+	}
+	return nil
+}
+
+// validateMirrorConfig 校验 mirror 参数块。idx<0 表示校验顶层 mirror_defaults。
+// 这里只做「配置阶段能确定的」检查：拼错的列名、越界比例、无法解析的间隔等，
+// 让启动即失败，而不是跑到一半才发现参数无效。
+func validateMirrorConfig(idx int, m MirrorConfig) error {
+	where := "mirror_defaults"
+	if idx >= 0 {
+		where = fmt.Sprintf("tables[%d].mirror", idx)
+	}
+	if m.Interval != "" {
+		d, err := time.ParseDuration(m.Interval)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("%s.interval 无法解析为正的时长（如 30m、6h、24h），当前为 %q", where, m.Interval)
+		}
+	}
+	if m.DeleteRatioGuard != nil && (*m.DeleteRatioGuard < 0 || *m.DeleteRatioGuard > 1) {
+		return fmt.Errorf("%s.delete_ratio_guard 必须位于 0~1 之间，当前为 %v", where, *m.DeleteRatioGuard)
+	}
+	if m.ChunkRows < 0 {
+		return fmt.Errorf("%s.chunk_rows 不能为负", where)
+	}
+	if m.LOBCompare != "" {
+		switch strings.ToLower(m.LOBCompare) {
+		case "length", "full", "skip":
+		default:
+			return fmt.Errorf("%s.lob_compare 必须为 length、full 或 skip，当前为 %q", where, m.LOBCompare)
+		}
+	}
+	for j, c := range m.CompareColumns {
+		if !validIdentifier(c) {
+			return fmt.Errorf("%s.compare_columns[%d]=%q 含非法字符（仅允许字母、数字、下划线）", where, j, c)
 		}
 	}
 	return nil
@@ -478,8 +649,11 @@ func (t TableConfig) ResolveMode() string {
 	if t.Mode == "" {
 		return "full"
 	}
-	return t.Mode
+	return strings.ToLower(strings.TrimSpace(t.Mode))
 }
+
+// IsMirror 报告该表是否为对账模式（mode: mirror）。
+func (t TableConfig) IsMirror() bool { return t.ResolveMode() == "mirror" }
 
 func (t TableConfig) ResolveBatchSize(globalDefault int) int {
 	if t.BatchSize > 0 {

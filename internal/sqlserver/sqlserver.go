@@ -338,6 +338,12 @@ func (w *Writer) BulkUpsert(ctx context.Context, db *sql.DB, target string, cols
 	return sqlserverBulkUpsert(ctx, db, target, cols, rows, upsert)
 }
 
+// DeleteByPKs 按主键批量删除目标端行（dialect.RowDeleter 可选扩展，供 mirror 对账修复使用）。
+// 块大小受 SQL Server 单条语句 2100 参数上限约束（常量留有余量）。
+func (w *Writer) DeleteByPKs(ctx context.Context, db *sql.DB, target string, pkCols []string, keys [][]interface{}) (int64, error) {
+	return dialect.DeleteByPKsChunked(ctx, db, target, pkCols, keys, w.QuoteIdentifier, w.Placeholder, maxPlaceholders)
+}
+
 func (w *Writer) Truncate(db *sql.DB, table string) error { return sqlserverTruncate(db, table) }
 
 func (w *Writer) TableExists(db *sql.DB, database, table string) (bool, error) {
