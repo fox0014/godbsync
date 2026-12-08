@@ -1,7 +1,6 @@
 package syncer
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -31,11 +30,6 @@ func (s *Syncer) FullSync(t config.TableConfig, fresh bool) (*ValidateBoundary, 
 	if err != nil {
 		return nil, err
 	}
-	colNames := make([]string, len(cols))
-	for i, c := range cols {
-		colNames[i] = t.TargetColName(c.Name)
-	}
-
 	pk := s.reader.PrimaryKey(s.sourceDB, s.sourceNamespace(t), strings.ToUpper(t.Name))
 	var (
 		anchorName    string
@@ -78,6 +72,13 @@ func (s *Syncer) FullSync(t config.TableConfig, fresh bool) (*ValidateBoundary, 
 	anchorSQL := anchorName
 	if !anchorIsRowID {
 		anchorSQL = s.reader.QuoteIdentifier(anchorName)
+	}
+
+	// 分片并行读：单列数值锚点 + shards>1。truncate 的清空与断点重置在分片路径内部处理，
+	// 避免这里先清表、那里又从旧段续传的两套语义打架。
+	if s.shardsEligible(t, cols, anchorIdx, anchorIsRowID) {
+		tracker := s.queryTotal(srcRef, "", nil)
+		return s.fullSyncSharded(t, target, srcRef, cols, anchorName, anchorIdx, anchorKind, fresh, tracker)
 	}
 
 	var baseQuery string
@@ -185,7 +186,10 @@ func (s *Syncer) FullSync(t config.TableConfig, fresh bool) (*ValidateBoundary, 
 	}
 	tracker := s.queryTotal(srcRef, countWhere, args)
 	s.log.Infof("开始全量同步 %s -> %s", srcRef, target)
-	_, finalAnchor, err := s.transferFull(t, target, cols, colNames, anchorIdx, anchorIsRowID, query, args, tracker)
+	// 与 truncate 分支统一走并发管道：读、写各自成批推进，读写重叠而非交替等待。
+	// 断点语义随之从「每批写完立即落盘」变为「有序窗口 + 周期落盘」：中断后会回读
+	// 少量已写入批次，由幂等 upsert 覆盖，不丢数据。
+	_, finalAnchor, err := s.transferFullConcurrent(t, target, cols, query, args, anchorIdx, anchorIsRowID, anchorKind, tracker)
 	if err != nil {
 		return nil, err
 	}
@@ -195,115 +199,6 @@ func (s *Syncer) FullSync(t config.TableConfig, fresh bool) (*ValidateBoundary, 
 		boundary = &ValidateBoundary{Column: anchorName, Value: finalAnchor}
 	}
 	return boundary, nil
-}
-
-func (s *Syncer) transferFull(t config.TableConfig, target string, cols []types.Column, colNames []string, anchorIdx int, anchorIsRowID bool, query string, args []interface{}, tracker *progressTracker) (int64, interface{}, error) {
-	srcDB, closeSrc, err := s.sourceReadDB(t)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer closeSrc()
-	rows, err := srcDB.Query(query, args...)
-	if err != nil {
-		return 0, nil, fmt.Errorf("查询源表 %s 失败: %w", t.Name, err)
-	}
-	defer rows.Close()
-
-	scanCols := len(cols)
-	if anchorIsRowID {
-		scanCols = len(cols) + 1
-	}
-	batchSize := t.ResolveBatchSize(s.cfg.ResolveBatchSize())
-	anchorKind := "pk"
-	if anchorIsRowID {
-		anchorKind = "rowid"
-	}
-
-	var (
-		total               int64
-		batch               = make([][]interface{}, 0, batchSize)
-		batchAnchor         string
-		lastAnchorVal       interface{}
-		lastCommittedAnchor interface{}
-		cpOK                = true
-	)
-
-	flush := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		if _, e := s.writer.BulkUpsert(context.TODO(), s.targetDB, target, colNames, batch, true); e != nil {
-			if t.IgnoreErrors {
-				s.log.Warnf("批量写入 %s 失败（忽略并继续）: %v", target, e)
-				cpOK = false
-			} else {
-				return fmt.Errorf("批量写入 %s 失败: %w", target, e)
-			}
-		} else if batchAnchor != "" && cpOK {
-			lastCommittedAnchor = lastAnchorVal
-			if e := s.state.SetCheckpoint(target, batchAnchor, anchorKind); e != nil {
-				return fmt.Errorf("写入断点失败: %w", e)
-			}
-		}
-		n := int64(len(batch))
-		total += n
-		tracker.Add(n)
-		if tracker.ShouldLog() {
-			tracker.LogProgress(s.log, target)
-		}
-		batch = make([][]interface{}, 0, batchSize)
-		batchAnchor = ""
-		return nil
-	}
-
-	for rows.Next() {
-		vals, e := s.reader.ScanRow(rows, scanCols)
-		if e != nil {
-			if ferr := flush(); ferr != nil {
-				return total, lastCommittedAnchor, ferr
-			}
-			return total, lastCommittedAnchor, fmt.Errorf("扫描行失败: %w", e)
-		}
-
-		var anchorVal interface{}
-		if anchorIdx >= 0 && anchorIdx < len(vals) {
-			anchorVal = vals[anchorIdx]
-		}
-		lastAnchorVal = anchorVal
-		anchorDBType := ""
-		if !anchorIsRowID && anchorIdx >= 0 && anchorIdx < len(cols) {
-			anchorDBType = cols[anchorIdx].DBType
-		}
-		anchorStr := s.anchorString(anchorVal, anchorDBType)
-
-		var norm []interface{}
-		if anchorIsRowID {
-			norm = make([]interface{}, len(cols))
-			for i, v := range vals[:len(cols)] {
-				norm[i] = s.reader.Normalize(v, cols[i].DBType)
-			}
-		} else {
-			norm = make([]interface{}, len(vals))
-			for i, v := range vals {
-				norm[i] = s.reader.Normalize(v, cols[i].DBType)
-			}
-		}
-
-		batchAnchor = anchorStr
-		batch = append(batch, norm)
-		if len(batch) >= batchSize {
-			if e := flush(); e != nil {
-				return total, lastCommittedAnchor, e
-			}
-		}
-	}
-	if e := flush(); e != nil {
-		return total, lastCommittedAnchor, e
-	}
-	if e := rows.Err(); e != nil {
-		return total, lastCommittedAnchor, fmt.Errorf("扫描 %s 出错: %w", target, e)
-	}
-	return total, lastCommittedAnchor, nil
 }
 
 func (s *Syncer) transferFullConcurrent(t config.TableConfig, target string, cols []types.Column, query string, args []interface{}, anchorIdx int, anchorIsRowID bool, anchorKind string, tracker *progressTracker) (int64, interface{}, error) {
@@ -324,6 +219,7 @@ func (s *Syncer) transferFullConcurrent(t config.TableConfig, target string, col
 		return 0, nil, err
 	}
 	defer closeSrc()
+	lim := newRowLimiter(s.cfg.ResolveLimit(t), batchSize)
 	reader := func(jobs chan<- pipelineJob, stop <-chan struct{}) error {
 		rows, err := srcDB.Query(query, args...)
 		if err != nil {
@@ -368,6 +264,11 @@ func (s *Syncer) transferFullConcurrent(t config.TableConfig, target string, col
 			}
 			batch = append(batch, norm)
 			if len(batch) == batchSize {
+				// 限流放在「推给写协程之前」：读被令牌卡住时队列自然变空，
+				// worker 随之闲下来，读写两侧的速率同时被这一处控住。
+				if !lim.wait(stop, len(batch)) {
+					return nil
+				}
 				select {
 				case jobs <- pipelineJob{seq: seq, anchor: batchAnchor, rows: batch}:
 				case <-stop:
@@ -378,6 +279,9 @@ func (s *Syncer) transferFullConcurrent(t config.TableConfig, target string, col
 			}
 		}
 		if len(batch) > 0 {
+			if !lim.wait(stop, len(batch)) {
+				return nil
+			}
 			select {
 			case jobs <- pipelineJob{seq: seq, anchor: batchAnchor, rows: batch}:
 			case <-stop:
@@ -404,7 +308,7 @@ func (s *Syncer) transferFullConcurrent(t config.TableConfig, target string, col
 	// 做最终 flush，断点只落在上一个安全点，而窗口提交后的若干批次已写进目标表。
 	// 续传从旧断点重读这些行时，普通 INSERT 会撞主键（Error 1062）；
 	// ON DUPLICATE KEY UPDATE / MERGE / ON CONFLICT 会把已写行安全覆盖。
-	total, _, err := s.runConcurrentPipeline(target, colNames, batchSize, t.IgnoreErrors, true, reader, persist, tracker)
+	total, _, err := s.runConcurrentPipeline(target, colNames, batchSize, 0, t.IgnoreErrors, true, reader, persist, tracker)
 	if err != nil {
 		return total, nil, err
 	}

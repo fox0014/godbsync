@@ -8,6 +8,21 @@ type CheckpointRow struct {
 	UpdatedAt  string
 }
 
+// ShardRow 是分片同步中一段的进度。
+//
+// Lo/Hi 是锚点列的区间边界（Lo 含、Hi 不含），以字符串存储以便同时适配四种方言；
+// Hi 为空表示「尾段开放」（无上界），用于覆盖同步期间源端新增、超出初始 MAX 的行。
+// Anchor 是该段已同步到的锚点值；Done 为真表示该段已跑完。
+type ShardRow struct {
+	TableName string
+	ShardID   int
+	Lo        string
+	Hi        string
+	Anchor    string
+	Done      bool
+	UpdatedAt string
+}
+
 // Backend 是「同步进度」状态的存储后端抽象。
 // 两个实现：MySQL（进度存于目标库）与 SQLite（进度存于本地文件）。
 // 通过 -state 选项切换，使水位表/断点表的物理位置可配置：
@@ -21,6 +36,8 @@ type Backend interface {
 	EnsureCheckpointTable() error
 	// EnsureWrittenRowsTable 创建（若不存在）已写入行数表。
 	EnsureWrittenRowsTable() error
+	// EnsureShardTable 创建（若不存在）分片进度表。
+	EnsureShardTable() error
 
 	// GetWatermark 读取表的水位值；found=false 表示尚未同步过。
 	GetWatermark(table string) (value string, found bool, err error)
@@ -33,6 +50,12 @@ type Backend interface {
 	SetCheckpoint(table, anchor, kind string) error
 	// ClearCheckpoint 删除表的断点记录。
 	ClearCheckpoint(table string) error
+	// ListShards 按段号升序列出某表的分片进度；无记录返回空切片。
+	ListShards(table string) ([]ShardRow, error)
+	// SaveShard 写入/更新一段的进度（按 table+shard_id upsert）。
+	SaveShard(row ShardRow) error
+	// ClearShards 删除某表的全部分片记录。
+	ClearShards(table string) error
 	// ListCheckpoints 列出全部表的断点记录（按表名排序）。
 	ListCheckpoints() ([]CheckpointRow, error)
 	// ClearAllCheckpoints 删除全部表的断点记录。

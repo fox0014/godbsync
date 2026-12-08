@@ -81,6 +81,7 @@ func (s *Syncer) transferWithWatermark(t config.TableConfig, target string, cols
 		return 0, nil, err
 	}
 	defer closeSrc()
+	lim := newRowLimiter(s.cfg.ResolveLimit(t), batchSize)
 	reader := func(jobs chan<- pipelineJob, stop <-chan struct{}) error {
 		rows, err := srcDB.Query(query, args...)
 		if err != nil {
@@ -112,6 +113,9 @@ func (s *Syncer) transferWithWatermark(t config.TableConfig, target string, cols
 			}
 			batch = append(batch, norm)
 			if len(batch) == batchSize {
+				if !lim.wait(stop, len(batch)) {
+					return nil
+				}
 				select {
 				case jobs <- pipelineJob{seq: seq, anchor: bwm, rows: batch}:
 				case <-stop:
@@ -122,6 +126,9 @@ func (s *Syncer) transferWithWatermark(t config.TableConfig, target string, cols
 			}
 		}
 		if len(batch) > 0 {
+			if !lim.wait(stop, len(batch)) {
+				return nil
+			}
 			select {
 			case jobs <- pipelineJob{seq: seq, anchor: bwm, rows: batch}:
 			case <-stop:
@@ -136,5 +143,5 @@ func (s *Syncer) transferWithWatermark(t config.TableConfig, target string, cols
 		return s.state.SetWatermark(target, formatWatermark(wm))
 	}
 
-	return s.runConcurrentPipeline(target, colNames, batchSize, t.IgnoreErrors, true, reader, persist, tracker)
+	return s.runConcurrentPipeline(target, colNames, batchSize, 0, t.IgnoreErrors, true, reader, persist, tracker)
 }

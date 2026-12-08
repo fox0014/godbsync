@@ -234,6 +234,31 @@ func mergeMirrorConfig(base, over MirrorConfig) MirrorConfig {
 }
 
 // ResolveMirror 返回某张表最终的 mirror 参数（顶层 mirror_defaults 为底，表级覆盖）。
+// ResolveShards 返回某张表最终使用的分片数。1 表示不分片。
+// 上限与 syncer 内保持一致：段数过多会让连接数与调度开销吃掉并行收益。
+func (c *Config) ResolveShards(t TableConfig) int {
+	n := t.Shards
+	if n <= 0 {
+		n = c.Shards
+	}
+	if n <= 0 {
+		return 1
+	}
+	if n > 16 {
+		n = 16
+	}
+	return n
+}
+
+// ResolveLimit 返回某张表最终的读取速率上限（行/秒）。0 表示不限速。
+// 表级 limit 一旦出现即完全覆盖顶层，便于给个别大表单独放宽或收紧。
+func (c *Config) ResolveLimit(t TableConfig) int {
+	if t.Limit != nil {
+		return t.Limit.MaxRowsPerSec
+	}
+	return c.Limit.MaxRowsPerSec
+}
+
 func (c *Config) ResolveMirror(t TableConfig) MirrorOptions {
 	m := mergeMirrorConfig(c.MirrorDefaults, t.Mirror)
 	opts := MirrorOptions{
@@ -276,13 +301,17 @@ func (c *Config) ResolveMirror(t TableConfig) MirrorOptions {
 
 // TableConfig 单张表的同步配置。
 type TableConfig struct {
-	Name                 string            `yaml:"name"`
-	Schema               string            `yaml:"schema"`
-	Target               string            `yaml:"target"`
-	Mode                 string            `yaml:"mode"`
-	Watermark            string            `yaml:"watermark"`
-	Keys                 []string          `yaml:"keys"`
-	Mirror               MirrorConfig      `yaml:"mirror"`
+	Name      string       `yaml:"name"`
+	Schema    string       `yaml:"schema"`
+	Target    string       `yaml:"target"`
+	Mode      string       `yaml:"mode"`
+	Watermark string       `yaml:"watermark"`
+	Keys      []string     `yaml:"keys"`
+	Mirror    MirrorConfig `yaml:"mirror"`
+	// Limit 为表级限速覆盖；nil 表示沿用顶层 limit，显式写 0 表示该表不限速。
+	Limit *LimitConfig `yaml:"limit"`
+	// Shards 为表级分片数覆盖；0 表示沿用顶层。
+	Shards               int               `yaml:"shards"`
 	BatchSize            int               `yaml:"batch_size"`
 	Truncate             bool              `yaml:"truncate"`
 	IgnoreErrors         bool              `yaml:"ignore_errors"`
@@ -315,23 +344,33 @@ type StateConfig struct {
 	MySQL   StateMySQLConfig `yaml:"mysql"`
 }
 
+// LimitConfig 控制源端读取速率上限。
+// 与并发分片配合使用：分片让读取变快，限流保证变快之后不会把生产库压垮。
+// MaxRowsPerSec 为 0 或未配置表示不限速。
+type LimitConfig struct {
+	MaxRowsPerSec int `yaml:"max_rows_per_sec"`
+}
+
 // Config 是同步任务的顶层配置，聚合 source/target 两个数据库连接、进度后端与待同步表列表。
 // 由 YAML 反序列化得到，运行前须经 Validate 校验。
 type Config struct {
-	Source                      DBConfig      `yaml:"source"`
-	Target                      DBConfig      `yaml:"target"`
-	State                       StateConfig   `yaml:"state"`
-	Tables                      []TableConfig `yaml:"tables"`
-	MirrorDefaults              MirrorConfig  `yaml:"mirror_defaults"`
-	Workers                     int           `yaml:"workers"`
-	LogLevel                    string        `yaml:"log_level"`
-	AutoValidate                *bool         `yaml:"auto_validate"`
-	ValidateSampleSize          int           `yaml:"validate_sample_size"`
-	ValidateSampleOffset        int           `yaml:"validate_sample_offset"`
-	ValidateSampleRandom        bool          `yaml:"validate_sample_random"`
-	WatermarkCheckpointInterval int           `yaml:"watermark_checkpoint_interval"`
-	BatchTimeout                string        `yaml:"batch_timeout"`
-	BatchSize                   int           `yaml:"batch_size"`
+	Source         DBConfig      `yaml:"source"`
+	Target         DBConfig      `yaml:"target"`
+	State          StateConfig   `yaml:"state"`
+	Tables         []TableConfig `yaml:"tables"`
+	MirrorDefaults MirrorConfig  `yaml:"mirror_defaults"`
+	Limit          LimitConfig   `yaml:"limit"`
+	// Shards 是默认分片数（1 = 不分片）。仅对「单列数值主键」的全量表生效。
+	Shards                      int    `yaml:"shards"`
+	Workers                     int    `yaml:"workers"`
+	LogLevel                    string `yaml:"log_level"`
+	AutoValidate                *bool  `yaml:"auto_validate"`
+	ValidateSampleSize          int    `yaml:"validate_sample_size"`
+	ValidateSampleOffset        int    `yaml:"validate_sample_offset"`
+	ValidateSampleRandom        bool   `yaml:"validate_sample_random"`
+	WatermarkCheckpointInterval int    `yaml:"watermark_checkpoint_interval"`
+	BatchTimeout                string `yaml:"batch_timeout"`
+	BatchSize                   int    `yaml:"batch_size"`
 	// OracleArrayBinding 控制 Oracle 目标写入是否使用数组绑定（默认 true）。
 	// 设为 false 可回退到传统 UNION ALL 行展开写法（性能略低但兼容性更好，已充分验证）。
 	OracleArrayBinding *bool `yaml:"oracle_array_binding"`
@@ -468,6 +507,13 @@ func (c *Config) Validate() error {
 	if err := validateDBIdentifiers("target", c.Target); err != nil {
 		return err
 	}
+	// 限速：负值无意义（0 才是「不限」），配置错会让 limiter 行为不可预期。
+	if c.Limit.MaxRowsPerSec < 0 {
+		return fmt.Errorf("limit.max_rows_per_sec 不能为负数（0 表示不限速），当前为 %d", c.Limit.MaxRowsPerSec)
+	}
+	if c.Shards < 0 {
+		return fmt.Errorf("shards 不能为负数（0/1 表示不分片），当前为 %d", c.Shards)
+	}
 	if c.State.Backend == "mysql" && c.State.MySQL.Host != "" && !validHost(c.State.MySQL.Host) {
 		return fmt.Errorf("state.mysql.host 含非法字符（仅允许字母、数字、. : - _ /，不含空白与引号）")
 	}
@@ -548,6 +594,12 @@ func (c *Config) Validate() error {
 		}
 		if t.Schema != "" && !validIdentifier(t.Schema) {
 			return fmt.Errorf("tables[%d].schema 含非法字符（仅允许字母、数字、下划线，长度 1..63）", i)
+		}
+		if t.Limit != nil && t.Limit.MaxRowsPerSec < 0 {
+			return fmt.Errorf("tables[%d].limit.max_rows_per_sec 不能为负数（0 表示不限速），当前为 %d", i, t.Limit.MaxRowsPerSec)
+		}
+		if t.Shards < 0 {
+			return fmt.Errorf("tables[%d].shards 不能为负数（0/1 表示不分片），当前为 %d", i, t.Shards)
 		}
 		if t.Watermark != "" && !validIdentifier(t.Watermark) {
 			return fmt.Errorf("tables[%d].watermark 含非法字符（仅允许字母、数字、下划线）", i)

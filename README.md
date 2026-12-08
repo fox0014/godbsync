@@ -145,6 +145,8 @@ tables:
 
 **算法要点**：按 `keys` 首列的数值区间分块（值域取两侧 MIN/MAX 的并集，否则目标端独有的边界行永远删不掉），源端读成「键 → 指纹」的 map，目标端逐行探测——只比相等不比大小，绕开跨库排序规则不一致导致的游标错位。指纹不同的行会从源端批量重读并逐列定位，报告按列聚类。
 
+**验证覆盖**：`testdata/ci/mirror_case.sh` 在 CI 的 `mysql2mysql` / `mysql2pg` / `mysql2sqlserver` / `mysql2oracle` 四个方向各跑一次，断言「源端增 3、改 2、删 1 → 报 3/2/1 且退出码 1 → `--apply` → 复跑 0/0/0 且退出码 0」。删除只发生在目标端，这四个方向正好让 mysql、postgresql、sqlserver、oracle 四份 `RowDeleter` 各真正执行一次（占位符 `?` / `$n` / `@pn` / `:n` 与参数上限的差异都在这一步暴露）。
+
 **已知边界**
 
 - 每次都要两侧全表读一遍，适合夜间核对，不是秒级复制（要秒级得上 CDC，代价是生产库开 binlog/LogMiner）。
@@ -169,7 +171,11 @@ tables:
 | `tables[].schema` | 源表属主（Oracle/SQL Server 源为 schema，MySQL 源为数据库，PostgreSQL 源默认 `public`） |
 | `tables[].column_mapping` | 源列名 → 目标列名的映射 |
 | `source.encrypt` / `target.encrypt` | PostgreSQL/SQL Server SSL 模式（如 `disable`、`require`、`verify-ca`，默认 `disable`） |
-| `workers` | 并发写入 worker 数（全局，默认 `4`） |
+| `workers` | 并发写入 worker 数（全局，默认 `4`；分片时按段均摊） |
+| `shards` | 分片数（全局，默认 `1` 不分片，上限 16）。仅对**单列数值主键**的全量表生效 |
+| `tables[].shards` | 表级分片数覆盖（`0` 表示沿用顶层） |
+| `limit.max_rows_per_sec` | 全局读取限速（行/秒，`0` 不限）。分片时是**所有段共享**的总速率 |
+| `tables[].limit.max_rows_per_sec` | 表级限速覆盖（显式 `0` 表示该表不限速） |
 | `auto_validate` | 同步完成后自动校验（默认 `true`） |
 | `validate_sample_size` | 内容校验抽样行数（默认 `100`） |
 | `validate_sample_random` | 抽样起点是否随机（默认 `false`） |
@@ -224,6 +230,32 @@ CLI `-state` 标志可覆盖配置文件：
 - **重做**：`-fresh` 清除断点强制从头全量
 - **`truncate: true`**：清空目标表 + 并发全量，运行中周期写检查点，中断后可续传（检测到断点时跳过 truncate）
 
+## 分片并行读与限速
+
+全量同步默认是「一个读取协程 + N 个写入协程」，读慢时写入并发再多也没用。把表按锚点切成若干区间并行读取：
+
+```yaml
+shards: 4                      # 全局默认分片数（1 = 不分片）
+limit:
+  max_rows_per_sec: 20000      # 全局限速：所有段加起来不超过这个速率
+
+tables:
+  - name: T_BIG_ORDER
+    mode: full
+    shards: 8                  # 大表单独调
+    limit:
+      max_rows_per_sec: 8000   # 这张表更保守，避免压到生产库
+```
+
+- **只有「单列数值主键」的表能分片**。Oracle ROWID 是不透明伪列、不能插值比较；字符串/日期主键需要采样边界（尚未支持）；多列/无主键本来就不可锚定 —— 这几种都会退化为单段，行为与以前完全一致。
+- **每段独立断点**，存在 `godbsync_shards` 表（`shards` 表的 `(table_name, shard_id)` 唯一）。中断后重跑只补未完成段；全部段完成后才写原来的单值断点，`monitor` / `validate` 的语义不变。
+- **尾段开放**：最后一段没有上界，覆盖同步期间源端新增、超出初始 `MAX(pk)` 的行。
+- **限速是全表共享的**：`shards: 4` + `max_rows_per_sec: 20000` 表示四段加起来 2 万行/秒，不是每段 2 万。
+- **`workers` 按段均摊**：总并发约为 `shards × (workers/shards)`，不会被段数放大成 `shards × workers` 个连接。
+- 分片边界一旦算好就持久化，**改了 `shards` 会重新规划区间并作废已完成段的进度**（日志会提示）。真要重来建议直接 `-fresh`。
+
+> 注意：分片期间单值断点不会更新（只有全部段完成才写），所以 `monitor` 看到的「最后同步位置」会停在上一次完成的位置；实时行数进度仍来自已写入行数表。
+
 ## 特性
 
 - **双向同步**：`Oracle ⇄ MySQL`、`SQL Server ⇄ MySQL`、`PostgreSQL ⇄ MySQL`、`PostgreSQL ⇄ Oracle`、`PostgreSQL ⇄ SQL Server`，由 `source.dialect` / `target.dialect` 决定方向，无需改代码
@@ -231,7 +263,8 @@ CLI `-state` 标志可覆盖配置文件：
 - **自动建表**：`init` 根据源列类型生成目标方言的 DDL（MySQL/Oracle/SQL Server/PostgreSQL 目标各自生成对应方言 DDL）
 - **全量 + 断点续传**：分批幂等 upsert，truncate 与非 truncate 模式均支持中断续传
 - **增量 + 周期检查点**：基于水位列持续推进，并发写入下周期持久化已提交水位
-- **并发写入**：`workers` 配置批量并发插入
+- **并发写入**：`workers` 配置批量并发插入；全量（含非 truncate 路径）统一走「读一批 / 写一批」重叠的并发管道
+- **分片并行读 + 全局限速**：`shards > 1` 时按单列数值主键切区间并行读取，每段独立断点，中断后只补未完成段；`limit.max_rows_per_sec` 在读取出口按行装令牌闸门，同时约束读与写
 - **数据校验**：行数比对 + 主键抽样 SHA256 校验和；`auto_validate` 同步后自动触发
 - **同步状态查看**：`monitor -cli` 终端报告 / `monitor`（或 `-web`）Web 仪表盘，只读进度后端（断点/水位）；`--verify` 实时 COUNT(*) 一致性校验，支持 `--watch N` 持续刷新、`--quick` 仅读进度后端
 - **守护模式**：`daemon` 定时轮询增量

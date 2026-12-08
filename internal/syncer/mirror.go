@@ -71,6 +71,7 @@ func (s *Syncer) Mirror(t config.TableConfig, apply bool) (*MirrorReport, error)
 		srcRef: t.SourceRef(s.cfg.Source.Schema),
 		target: t.TargetName(),
 		report: &MirrorReport{Table: t.TargetName(), ColumnDiffs: map[string]int64{}},
+		lim:    newRowLimiter(s.cfg.ResolveLimit(t), 0),
 	}
 	defer func() { r.report.Elapsed = time.Since(start) }()
 
@@ -133,6 +134,7 @@ type mirrorRun struct {
 	cmpIdx  []int          // 参与内容比对的列下标
 	dstCols []string       // 目标端列名（已按 column_mapping 映射并引用）
 	report  *MirrorReport
+	lim     *rowLimiter // 读取限速（两侧共用一个，控总读取量）
 }
 
 // prepare 解析行身份（keys）、比对列与行数，并做那些只能运行时才知道的校验。
@@ -391,7 +393,16 @@ func (r *mirrorRun) compareChunk(c mirrorChunk) ([][]interface{}, [][]interface{
 	}
 	byKey := make(map[string]entry, 1<<10)
 	keyVals := make(map[string][]interface{}, 1<<10)
+	scanned := 0
 	for srcRows.Next() {
+		// 限速在读取侧：对账要全表读两侧，没有令牌闸门时大表会把源库 IO 顶满。
+		// stop 传 nil —— 对账是同步调用、没有取消通道，nil channel 在 select 中永不就绪，
+		// 等价于「只等计时器」。
+		scanned++
+		if scanned >= mirrorScanBatch {
+			r.lim.wait(nil, scanned)
+			scanned = 0
+		}
 		vals, e := s.reader.ScanRow(srcRows, len(r.cols))
 		if e != nil {
 			srcRows.Close()
@@ -415,6 +426,7 @@ func (r *mirrorRun) compareChunk(c mirrorChunk) ([][]interface{}, [][]interface{
 	if closeErr != nil {
 		return nil, nil, nil, fmt.Errorf("扫描源表 %s 出错: %w", r.srcRef, closeErr)
 	}
+	r.lim.wait(nil, scanned)
 
 	// ② 目标端逐行探测：命中则从 map 移除，未能命中的自然只剩「仅源端有」。
 	dstWhere, dstArgs := rangeWhere(s.writer.QuoteIdentifier, s.writer.Placeholder, r.t.TargetColName(r.keyCols[0]), c)
@@ -426,7 +438,13 @@ func (r *mirrorRun) compareChunk(c mirrorChunk) ([][]interface{}, [][]interface{
 
 	var deleteVals [][]interface{}
 	suspects := make(map[string][]interface{}, 16)
+	scanned = 0
 	for dstRows.Next() {
+		scanned++
+		if scanned >= mirrorScanBatch {
+			r.lim.wait(nil, scanned)
+			scanned = 0
+		}
 		vals, e := s.reader.ScanRow(dstRows, len(r.cols))
 		if e != nil {
 			dstRows.Close()
@@ -459,6 +477,7 @@ func (r *mirrorRun) compareChunk(c mirrorChunk) ([][]interface{}, [][]interface{
 	if closeErr != nil {
 		return nil, nil, nil, fmt.Errorf("扫描目标表 %s 出错: %w", r.target, closeErr)
 	}
+	r.lim.wait(nil, scanned)
 
 	// ③ map 剩余 = 仅源端有。
 	inserts := make([][]interface{}, 0, len(byKey))

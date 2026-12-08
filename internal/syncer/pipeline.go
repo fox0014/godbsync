@@ -29,13 +29,18 @@ func (s *Syncer) runConcurrentPipeline(
 	target string,
 	colNames []string,
 	batchSize int,
+	workers int,
 	ignoreErrors bool,
 	upsert bool,
 	reader func(jobs chan<- pipelineJob, stop <-chan struct{}) error,
 	persistAnchor func(wm interface{}) error,
 	tracker *progressTracker,
 ) (int64, interface{}, error) {
-	workers := s.cfg.Workers
+	// workers<=0 表示沿用全局配置；分片路径按段折算后显式传入，避免
+	// 「段数 × 全局 worker 数」把目标库连接池打爆。
+	if workers < 1 {
+		workers = s.cfg.Workers
+	}
 	if workers < 1 {
 		workers = 4
 	}

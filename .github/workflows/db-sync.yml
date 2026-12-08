@@ -319,7 +319,9 @@ jobs:
           }
 
           gen_config ci-full.yaml "tables:
-            - { name: T_ANCHOR,   mode: full, truncate: true }
+            # T_ANCHOR 带单列数值主键，用 4 段并行读覆盖分片路径（含分段边界、
+            # 各段独立断点、truncate 后重跑）。不适用的表（无主键/空表）自动退化单段。
+            - { name: T_ANCHOR,   mode: full, truncate: true, shards: 4 }
             - { name: T_TYPES,    mode: full, truncate: true }
             - { name: T_RESERVED, mode: full, truncate: true }
             - { name: T_NOPK,     mode: full, truncate: true }
@@ -464,13 +466,25 @@ jobs:
 
       # 对账回归：源端增 3、改 2、删 1，目标端不动；
       # 断言报告数字精确（3/2/1）、退出码 1，apply 后重跑必须 0/0/0 且退出码 0。
-      # 只在 mysql2mysql 跑：对账语义与方言无关，没必要在 13 个方向重复一遍。
-      - name: mirror 对账（mysql2mysql）
-        if: matrix.name == 'mysql2mysql'
+      #
+      # 为什么是这四个方向：DELETE 只发生在【目标端】，要覆盖哪份 RowDeleter，
+      # 就必须让该方言站在 target。「MySQL 作源」的四个方向正好各覆盖一份实现：
+      #   mysql2mysql     → mysql（? 占位符）
+      #   mysql2pg        → postgresql（$n 连续编号）
+      #   mysql2sqlserver → sqlserver（@pn + 2100 参数上限）
+      #   mysql2oracle    → oracle（:n + IN 列表 1000 项上限）
+      # 其余 oracle2* / pg2* 方向的目标端已被上面四份覆盖，重复跑只烧分钟数。
+      # 反向方向（如 pg2mysql）测的仍是 mysql 的删除实现，补不了 PG 那份。
+      - name: mirror 对账（覆盖目标端各方言删除实现）
+        if: contains(fromJSON('["mysql2mysql","mysql2pg","mysql2sqlserver","mysql2oracle"]'), matrix.name)
         env:
+          SRC_DIALECT: ${{ matrix.src }}
+          DST_DIALECT: ${{ matrix.dst }}
           SRC_CID: ${{ job.services.src.id }}
           DST_CID: ${{ job.services.dst.id }}
-        run: ./testdata/ci/mirror_case.sh
+        # 用 bash 显式调用而不是 ./script：避免 checkout 在 Windows 上丢掉可执行位
+        # 导致 126 permission denied（历史上已踩过一次）。
+        run: bash testdata/ci/mirror_case.sh
 
       # 断点续传回归：只在 mysql2mysql 跑。读本地进度日志触发中断（不用 docker exec
       # 查行数——一次 exec 往返可能数百毫秒，等结果回来同步已跑完），

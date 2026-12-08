@@ -26,6 +26,11 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o godbsync.exe .
   源端 keys 重复即中止（map 会折叠重复键，结果错得隐蔽）；`keys` 须为目标主键左前缀，
   目标表无主键直接拒绝（upsert 会退化成 INSERT 写出重复行）。
   精度差异（时间被目标列精度截断）单独计数，不计入待修复行数——逐行修永远收敛不了。
+  CI 回归：`testdata/ci/mirror_case.sh` 在 mysql2mysql / mysql2pg / mysql2sqlserver /
+  mysql2oracle 四个方向各跑一次。**DELETE 只发生在目标端**，所以这四个方向分别覆盖
+  mysql / postgresql / sqlserver / oracle 四份 `RowDeleter`（`?` / `$n` / `@pn` / `:n`
+  的占位符与参数上限差异都在这一步暴露）；拿反方向（如 pg2mysql）测的仍是 mysql 那份，
+  补不了 PG 的实现。
 - `monitor`：查看同步状态，两种形态（底层共用 `computeStatusRow`）：
   - `monitor -cli`：终端报告（等同原 `status` 子命令）。只读展示各表同步状态：读取进度后端（断点 anchor / 增量水位）作为「最后同步位置」；
     非 `--quick` 时额外实时统计源/目标行数做一致性校验（需源+目标双连接），状态判定
@@ -121,6 +126,16 @@ Oracle 与 SQL Server 都不支持元组 `IN`；块大小按方言参数上限�
   syncer 在调用处传入 `cols[i].DBType`。
 - **全量锚点**：单列主键 → 按该列有序断点续传；Oracle 无主键 → `ROWID`；
   MySQL/SQL Server 源无单列主键/多列主键 → 退化为无序全量（不续传、不校验边界）。
+- **分片并行读**（`internal/syncer/shard.go`）：`shards > 1` 且锚点为**单列数值列**时，
+  按 `MIN/MAX` 插值切段（`shardBounds`：首段无下界、尾段开放、相邻段严格衔接），
+  每段独立 reader + 独立断点，并行执行。ROWID（不透明伪列，不可比较）、非数值列、
+  多列/无主键均**不分片**，走原单段路径。
+  `shards=1`（默认）时 `shardsEligible` 直接返回 false，行为与旧版本完全一致。
+  非 truncate 与 truncate 的全量统一走 `transferFullConcurrent`（串行 `transferFull` 已删除）。
+- **限速**（`internal/syncer/limiter.go`）：自研按行令牌桶（刻意不引 `x/time/rate`——
+  它会把 go.mod 的 go 指令抬到 1.26）。闸门装在 reader **推批次之前**：读被令牌卡住时
+  队列变空，worker 自然闲下来，一处同时约束读写。分片时**各段共享同一个 limiter**，
+  否则 `shards × max_rows_per_sec` 会让实际速率放大数倍。
 
 ### 进度存储（水位/断点）
 `state` 包抽象为 `Backend` 接口，两种实现：
@@ -134,6 +149,11 @@ Oracle 与 SQL Server 都不支持元组 `IN`；块大小按方言参数上限�
   （默认 10s）周期持久化，中断只补剩余；失败批次（含 `ignore_errors`）冻结窗口，避免越界丢数据。
 - truncate=true 全量同步支持断点续传：运行中记录断点，中断后重跑检测到断点时跳过 truncate、从断点
   续传（fresh=true 强制清空重新全量）。
+- 分片进度存于独立的 `godbsync_shards` 表（`Backend.EnsureShardTable/ListShards/SaveShard/ClearShards`，
+  SQLite 与 MySQL 两后端均实现）。**段边界必须持久化**：两次运行各自重算会让续传读到错位区间。
+  全部段完成后才写原单值断点，故 `monitor`/`validate` 的语义不变；`shards` 改动会重新规划区间并
+  作废已完成段进度（日志提示）。SQLite 后端 `MaxOpenConns=1`，多段并发 `SaveShard` 会被串行化，
+  因只在周期检查点写入（默认 10s）故可接受。
 
 ## 约束
 - 保持纯 Go，禁 CGO / Oracle 客户端驱动。SQLite 后端用 `modernc.org/sqlite`（纯 Go）；SQL Server 用 `microsoft/go-mssqldb`（纯 Go）满足此约束。

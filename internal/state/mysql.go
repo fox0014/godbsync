@@ -11,6 +11,7 @@ const (
 	watermarkTable   = "godbsync_watermark"
 	checkpointTable  = "godbsync_checkpoint"
 	writtenRowsTable = "godbsync_written_rows"
+	shardTable       = "godbsync_shards"
 )
 
 // mysqlBackend 把进度表建在 MySQL 目标库内。
@@ -194,6 +195,72 @@ func (b *mysqlBackend) ClearWrittenRows(table string) error {
 	q := fmt.Sprintf("DELETE FROM %s WHERE table_name = ?", writtenRowsTable)
 	if _, err := b.db.Exec(q, table); err != nil {
 		return fmt.Errorf("清除已写入行数失败: %w", err)
+	}
+	return nil
+}
+
+func (b *mysqlBackend) EnsureShardTable() error {
+	ddl := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		table_name VARCHAR(128) NOT NULL,
+		shard_id   INT NOT NULL,
+		lo_value   VARCHAR(512) NOT NULL DEFAULT '',
+		hi_value   VARCHAR(512) NOT NULL DEFAULT '',
+		anchor     VARCHAR(512) NOT NULL DEFAULT '',
+		done       TINYINT NOT NULL DEFAULT 0,
+		updated_at DATETIME NOT NULL,
+		PRIMARY KEY (table_name, shard_id)
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`, shardTable)
+	if _, err := b.db.Exec(ddl); err != nil {
+		return fmt.Errorf("创建分片进度表失败: %w", err)
+	}
+	return nil
+}
+
+func (b *mysqlBackend) ListShards(table string) ([]ShardRow, error) {
+	q := fmt.Sprintf(`SELECT table_name, shard_id, lo_value, hi_value, anchor, done,
+		DATE_FORMAT(updated_at,'%%Y-%%m-%%d %%H:%%i:%%s') FROM %s WHERE table_name = ? ORDER BY shard_id ASC`, shardTable)
+	rows, err := b.db.Query(q, table)
+	if err != nil {
+		return nil, fmt.Errorf("读取分片进度失败: %w", err)
+	}
+	defer rows.Close()
+	var out []ShardRow
+	for rows.Next() {
+		var (
+			r    ShardRow
+			done int
+		)
+		if e := rows.Scan(&r.TableName, &r.ShardID, &r.Lo, &r.Hi, &r.Anchor, &done, &r.UpdatedAt); e != nil {
+			return nil, fmt.Errorf("读取分片进度行失败: %w", e)
+		}
+		r.Done = done != 0
+		out = append(out, r)
+	}
+	if e := rows.Err(); e != nil {
+		return nil, fmt.Errorf("遍历分片进度失败: %w", e)
+	}
+	return out, nil
+}
+
+func (b *mysqlBackend) SaveShard(row ShardRow) error {
+	q := fmt.Sprintf(`INSERT INTO %s (table_name, shard_id, lo_value, hi_value, anchor, done, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, NOW())
+		ON DUPLICATE KEY UPDATE lo_value = VALUES(lo_value), hi_value = VALUES(hi_value),
+			anchor = VALUES(anchor), done = VALUES(done), updated_at = NOW()`, shardTable)
+	done := 0
+	if row.Done {
+		done = 1
+	}
+	if _, err := b.db.Exec(q, row.TableName, row.ShardID, row.Lo, row.Hi, row.Anchor, done); err != nil {
+		return fmt.Errorf("写入分片进度失败: %w", err)
+	}
+	return nil
+}
+
+func (b *mysqlBackend) ClearShards(table string) error {
+	q := fmt.Sprintf("DELETE FROM %s WHERE table_name = ?", shardTable)
+	if _, err := b.db.Exec(q, table); err != nil {
+		return fmt.Errorf("清除分片进度失败: %w", err)
 	}
 	return nil
 }
